@@ -77,7 +77,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: ${{ env.PS4_PAYLOAD_SDK }}
-          key: ps4-host-ubuntu24-x64-llvm18.1.8-${{ env.SDK_REV }}-umtx-v1
+          key: ps4-host-ubuntu24-x64-llvm18.1.8-${{ env.SDK_REV }}-umtx-v2
       - name: Install pinned SDK and C++ 18 runtime
         if: steps.host_sdk.outputs.cache-hit != 'true'
         run: |
@@ -87,6 +87,11 @@ jobs:
           # FreeBSD 9's umtx header assumes callers already included atomic.h.
           # libc++ 18 includes umtx.h directly; make the header self-contained.
           sed -i '/^#include <sys\/limits.h>/a #include <sys/types.h>\n#include <errno.h>\n#include <machine/atomic.h>' "$PS4_PAYLOAD_SDK/target/include/sys/umtx.h"
+          # The old FreeBSD header declares C functions without C linkage.
+          # Both libc++ and Boost use these functions for thread synchronization.
+          sed -i '/^int _umtx_op(/i __BEGIN_DECLS' "$PS4_PAYLOAD_SDK/target/include/sys/umtx.h"
+          sed -i '/^int _umtx_unlock(/a __END_DECLS' "$PS4_PAYLOAD_SDK/target/include/sys/umtx.h"
+          grep -A 8 '^__BEGIN_DECLS' "$PS4_PAYLOAD_SDK/target/include/sys/umtx.h"
           # Use the SDK's own cross-runtime recipe, matching the LLVM 18.1.8
           # runtime required by the PS4 port instead of its older default 15.
           sed 's/^LLVM_VER="15.0.7"$/LLVM_VER="18.1.8"/' "$RUNNER_TEMP/sdk-src/libcxx.sh" > "$RUNNER_TEMP/libcxx18.sh"
@@ -143,6 +148,23 @@ jobs:
           key: ps4-deps-ubuntu24-x64-llvm18.1.8-${{ env.SDK_REV }}-c11-v1-${{ hashFiles('deps.lock', 'patches/**') }}-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
             ps4-deps-ubuntu24-x64-llvm18.1.8-${{ env.SDK_REV }}-c11-v1-${{ hashFiles('deps.lock', 'patches/**') }}-
+      - name: Invalidate cached libraries with incorrect umtx linkage
+        run: |
+          # Keep all unaffected dependencies. A C++ mangled umtx reference
+          # cannot resolve to the PS4's C symbol, so rebuild its owning library.
+          shopt -s nullglob
+          for archive in out/deps-ps4/lib/*.a; do
+            symbols=$(llvm-nm-18 --undefined-only "$archive" 2>/dev/null)
+            if grep -Eq '_Z[0-9]+_umtx_(op|lock|unlock)' <<< "$symbols"; then
+              case "$(basename "$archive")" in
+                libboost_*) dep=boost ;;
+                libdisplaydevice*) dep=libdisplaydevice ;;
+                *) echo "Unexpected affected archive: $archive"; exit 1 ;;
+              esac
+              echo "Rebuilding $dep because $(basename "$archive") has stale C++ linkage"
+              rm -f "out/deps-ps4/.stamp-$dep"
+            fi
+          done
       - name: Build PS4 dependencies and streaming host
         id: build_host
         run: |
