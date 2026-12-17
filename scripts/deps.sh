@@ -69,7 +69,8 @@ while read -r name ver sha url; do
             patch -d "$dir" -p1 --forward --quiet < "$p"
         done
         echo "$want" > "$dir/.prospero-stamp"
-        rm -f "$prefix/.stamp-$name"
+        # The build stamp includes the source archive and patch hash. Re-extracting
+        # identical sources on a new CI runner must not invalidate compiled libraries.
     fi
     src[$name]=$dir
     version[$name]=$ver
@@ -88,8 +89,13 @@ for name in "${selected[@]}"; do
     script="$root/scripts/deps/$name.sh"
     [[ -f "$script" ]] || continue
     stamp="$prefix/.stamp-$name"
-    stamp_want="${version[$name]} $(sha256sum "$script" | cut -d' ' -f1)"
-    [[ "$(cat "$stamp" 2>/dev/null)" == "$stamp_want" ]] && continue
+    stamp_want="${version[$name]} $(cat "${src[$name]}/.prospero-stamp") $(sha256sum "$script" | cut -d' ' -f1)"
+    if [[ "$(cat "$stamp" 2>/dev/null)" == "$stamp_want" ]]; then
+        echo "Reusing compiled $name ${version[$name]} (cache/stamp hit)"
+        continue
+    fi
+    # An interrupted or failed rebuild must never leave a valid completion stamp.
+    rm -f "$stamp"
     echo "Building $name ${version[$name]}"
     for dep in "${order[@]}"; do
         var="src_${dep//-/_}"

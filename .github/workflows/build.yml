@@ -26,7 +26,15 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends clang-18 lld-18 llvm-18-dev make git
+      # The small diagnostic SDK is independent of the host's C++ runtime.
+      - name: Cache diagnostic SDK
+        id: smoke_sdk
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.PS4_PAYLOAD_SDK }}
+          key: ps4-smoke-ubuntu24-x64-llvm18-${{ env.SDK_REV }}-v1
       - name: Build the updated PS4 SDK
+        if: steps.smoke_sdk.outputs.cache-hit != 'true'
         run: |
           git clone https://github.com/ps4-payload-dev/sdk.git "$RUNNER_TEMP/sdk-src"
           git -C "$RUNNER_TEMP/sdk-src" checkout --detach "$SDK_REV"
@@ -34,8 +42,8 @@ jobs:
       - name: Build the official SDK example and our diagnostic
         run: |
           mkdir -p out/diagnostics
-          make -C "$RUNNER_TEMP/sdk-src/samples/hello_world"
-          cp "$RUNNER_TEMP/sdk-src/samples/hello_world/hello_world.elf" out/diagnostics/sdk-hello-world.elf
+          make -C "$PS4_PAYLOAD_SDK/samples/hello_world"
+          cp "$PS4_PAYLOAD_SDK/samples/hello_world/hello_world.elf" out/diagnostics/sdk-hello-world.elf
           "$PS4_PAYLOAD_SDK/bin/orbis-clang" -Wall -Wextra -Werror -g -o out/diagnostics/prospero-sdk-smoke.elf tools/ps4-sdk-smoke.c
           file out/diagnostics/*.elf
           llvm-readelf-18 -h out/diagnostics/*.elf
@@ -62,7 +70,16 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends clang-18 lld-18 llvm-18-dev libclang-rt-18-dev cmake ninja-build make git curl wget xz-utils patch python3 pkg-config perl
+      # Save the complete SDK and runtime immediately after they compile.
+      # Do not wait for Sunshine: later dependency errors must not lose this cache.
+      - name: Restore host SDK and C++ runtime
+        id: host_sdk
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ env.PS4_PAYLOAD_SDK }}
+          key: ps4-host-ubuntu24-x64-llvm18.1.8-${{ env.SDK_REV }}-umtx-v1
       - name: Install pinned SDK and C++ 18 runtime
+        if: steps.host_sdk.outputs.cache-hit != 'true'
         run: |
           git clone https://github.com/ps4-payload-dev/sdk.git "$RUNNER_TEMP/sdk-src"
           git -C "$RUNNER_TEMP/sdk-src" checkout --detach "$SDK_REV"
@@ -77,7 +94,18 @@ jobs:
           bash "$RUNNER_TEMP/libcxx18.sh"
           test -f "$PS4_PAYLOAD_SDK/target/lib/libc++.a"
           test -f "$PS4_PAYLOAD_SDK/target/lib/libc++experimental.a"
-      - name: Provide C11 static_assert in the PS4 SDK
+      - name: Verify cached or newly built SDK
+        run: |
+          test -x "$PS4_PAYLOAD_SDK/bin/orbis-clang"
+          test -f "$PS4_PAYLOAD_SDK/target/lib/libc++.a"
+          test -f "$PS4_PAYLOAD_SDK/target/lib/libc++experimental.a"
+      - name: Save host SDK and C++ runtime
+        if: steps.host_sdk.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ env.PS4_PAYLOAD_SDK }}
+          key: ${{ steps.host_sdk.outputs.cache-primary-key }}
+      - name: Provide C11 compatibility in the PS4 SDK
         run: |
           # FreeBSD 9 predates the C11 spelling in assert.h. Clang itself
           # supports _Static_assert; keep the actual assertion enabled.
@@ -93,7 +121,30 @@ jobs:
           # otherwise appends its binary startup object to stdin language mode.
           printf '#include <assert.h>\nstatic_assert(sizeof(int) == 4, "C11 assertion");\n' > "$RUNNER_TEMP/c11-assert.c"
           "$PS4_PAYLOAD_SDK/bin/orbis-clang" -std=c11 -c "$RUNNER_TEMP/c11-assert.c" -o "$RUNNER_TEMP/c11-assert.o"
+          # The SDK's old stddef.h also lacks max_align_t. Use Clang's own
+          # target-aware definition rather than guessing the PS4 ABI alignment.
+          cat >> "$PS4_PAYLOAD_SDK/target/include/stddef.h" <<'EOF'
+
+          #if !defined(__cplusplus) && defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+          #include <__stddef_max_align_t.h>
+          #endif
+          EOF
+          printf '#include <stddef.h>\n_Static_assert(_Alignof(max_align_t) >= _Alignof(long double), "max alignment");\n' > "$RUNNER_TEMP/c11-align.c"
+          "$PS4_PAYLOAD_SDK/bin/orbis-clang" -std=c11 -c "$RUNNER_TEMP/c11-align.c" -o "$RUNNER_TEMP/c11-align.o"
+      # A fresh key per run lets a failed build save additional completed libraries.
+      # Restore the most recent compatible snapshot, then deps.sh checks each stamp.
+      - name: Restore previously compiled dependencies
+        id: deps_cache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            .cache/deps/dl
+            out/deps-ps4
+          key: ps4-deps-ubuntu24-x64-llvm18.1.8-${{ env.SDK_REV }}-c11-v1-${{ hashFiles('deps.lock', 'patches/**') }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            ps4-deps-ubuntu24-x64-llvm18.1.8-${{ env.SDK_REV }}-c11-v1-${{ hashFiles('deps.lock', 'patches/**') }}-
       - name: Build PS4 dependencies and streaming host
+        id: build_host
         run: |
           export PROSPERO_COMMIT="${GITHUB_SHA::8}"
           # Build only the PS4 target, preserving the upstream dependency pins.
@@ -101,6 +152,16 @@ jobs:
           file out/ps4/prospero_sunshine_ps4.elf
           llvm-readelf-18 -h out/ps4/prospero_sunshine_ps4.elf
           (cd out/ps4 && sha256sum prospero_sunshine_ps4.elf > SHA256SUMS)
+      # Explicit save even if the host build failed. A dependency gets a
+      # completion stamp only after its build and install succeed.
+      - name: Save dependency progress even on failure
+        if: ${{ !cancelled() && (steps.build_host.outcome == 'success' || steps.build_host.outcome == 'failure') }}
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            .cache/deps/dl
+            out/deps-ps4
+          key: ${{ steps.deps_cache.outputs.cache-primary-key }}
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: prosperosunshine-ps4-14.02-experimental
