@@ -8,7 +8,7 @@ rm -rf "$b" && mkdir -p "$b" && cd "$b"
 CC="$sdk/bin/$tc-clang" AR="$sdk/bin/$tc-ar" RANLIB="$sdk/bin/$tc-ranlib" \
     "$src_openssl/Configure" BSD-x86_64 \
     no-shared no-module no-dso no-engine no-async no-tests no-apps no-docs no-ui-console \
-    --prefix="$prefix" --libdir=lib --openssldir=/user/homebrew/etc/ssl -O2 -fPIC >/dev/null
-make -j"$jobs" build_libs >/dev/null
-make install_dev >/dev/null 2>&1
+    --prefix="$prefix" --libdir=lib --openssldir=/user/homebrew/etc/ssl -O2 -fPIC
+make -j"$jobs" build_libs
+make install_dev
 cp "$src_openssl/LICENSE.txt" "$prefix/licenses/openssl.txt"

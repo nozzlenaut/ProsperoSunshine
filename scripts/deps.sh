@@ -95,7 +95,17 @@ for name in "${selected[@]}"; do
         var="src_${dep//-/_}"
         export "$var=${src[$dep]}"
     done
-    bash "$script"
+    # Keep verbose dependency output off the console unless that build fails.
+    # This makes CI failures actionable without printing thousands of successful compile commands.
+    log="$work/$name-build.log"
+    if bash "$script" >"$log" 2>&1; then
+        echo "Built $name successfully"
+    else
+        rc=$?
+        echo "ERROR: dependency $name failed (exit $rc)" >&2
+        tail -n 250 "$log" >&2
+        exit "$rc"
+    fi
     echo "$stamp_want" > "$stamp"
 done
 ls -la "$prefix/lib"/*.a

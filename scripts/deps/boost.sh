@@ -13,7 +13,7 @@ rm -rf "$b"
     "-DBOOST_INCLUDE_LIBRARIES=asio;property_tree;log;filesystem;format;endian;bind;core;process" \
     -DBOOST_LOG_USE_REGEX_BACKEND=std::regex -DBOOST_LOG_WITHOUT_SETTINGS_PARSERS=ON \
     -DBOOST_LOG_WITHOUT_IPC=ON -DBOOST_LOG_WITHOUT_SYSLOG=ON \
-    -DBOOST_FILESYSTEM_DISABLE_STATX=ON >/dev/null
-cmake --build "$b" -j"$jobs" >/dev/null
-cmake --install "$b" >/dev/null
+    -DBOOST_FILESYSTEM_DISABLE_STATX=ON
+cmake --build "$b" -j"$jobs"
+cmake --install "$b"
 cp "$src_boost/LICENSE_1_0.txt" "$prefix/licenses/boost.txt"

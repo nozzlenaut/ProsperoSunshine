@@ -19,9 +19,9 @@ cd "$b"
     --disable-everything --disable-autodetect --disable-programs --disable-doc --disable-network \
     --disable-x86asm --disable-debug --disable-shared --enable-static --enable-pic \
     --disable-avformat --disable-avfilter --disable-avdevice --disable-swresample \
-    --enable-avcodec --enable-avutil --enable-swscale --enable-bsf=h264_metadata,hevc_metadata >/dev/null
-make -j"$jobs" >/dev/null
-make install >/dev/null
+    --enable-avcodec --enable-avutil --enable-swscale --enable-bsf=h264_metadata,hevc_metadata
+make -j"$jobs"
+make install
 
 # Headers of the internal CBS API: everything the three headers Sunshine includes pull in.
 printf '#include "libavcodec/cbs_h264.h"\n#include "libavcodec/cbs_h265.h"\n#include "libavcodec/h264_levels.h"\n' \

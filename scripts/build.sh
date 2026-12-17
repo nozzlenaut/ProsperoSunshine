@@ -13,9 +13,9 @@ if [[ "${PROSPERO_TARGET:-ps5}" == ps4 ]]; then
     export PROSPERO_COMMIT=${PROSPERO_COMMIT:-unknown}
     build=${BUILD_DIR:-/tmp/prospero-build-ps4}
     echo "build: PS4, commit $PROSPERO_COMMIT"
-    bash "$root/scripts/deps.sh" >/dev/null
+    bash "$root/scripts/deps.sh"
     "$PS4_PAYLOAD_SDK/bin/orbis-cmake" -S "$root" -B "$build" -G Ninja -DCMAKE_VERBOSE_MAKEFILE=OFF \
-        -DPROSPERO_DEBUG="$([[ "${PROSPERO_DEBUG:-0}" == 1 ]] && echo ON || echo OFF)" >/dev/null
+        -DPROSPERO_DEBUG="$([[ "${PROSPERO_DEBUG:-0}" == 1 ]] && echo ON || echo OFF)"
     cmake --build "$build" "$@"
     ls -la "$root/out/ps4"/*.elf
     exit 0

@@ -7,7 +7,7 @@ b="$work/miniupnpc-build"
 rm -rf "$b"
 "$sdk/bin/$tc-cmake" -S "$src_miniupnpc" -B "$b" -G Ninja -DCMAKE_BUILD_TYPE=Release \
     -DCMAKE_INSTALL_PREFIX="$prefix" -DUPNPC_BUILD_STATIC=ON -DUPNPC_BUILD_SHARED=OFF -DUPNPC_BUILD_TESTS=OFF \
-    -DUPNPC_BUILD_SAMPLE=OFF -DCMAKE_VERBOSE_MAKEFILE=OFF >/dev/null
-cmake --build "$b" >/dev/null
-cmake --install "$b" >/dev/null
+    -DUPNPC_BUILD_SAMPLE=OFF -DCMAKE_VERBOSE_MAKEFILE=OFF
+cmake --build "$b"
+cmake --install "$b"
 cp "$src_miniupnpc/LICENSE" "$prefix/licenses/miniupnpc.txt"
