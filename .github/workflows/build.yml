@@ -17,10 +17,11 @@ jobs:
     env:
       # This upstream commit adds 14.02 and 14.04 offsets.
       SDK_REV: ec404898c2829712d9b774cbf5ee6ad5c388a949
-      PS4_PAYLOAD_SDK: ${{ runner.temp }}/ps4-payload-sdk
       LLVM_CONFIG: llvm-config-18
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - name: Set SDK location
+        run: echo "PS4_PAYLOAD_SDK=$RUNNER_TEMP/ps4-payload-sdk" >> "$GITHUB_ENV"
       - name: Install build tools
         run: |
           sudo apt-get update
