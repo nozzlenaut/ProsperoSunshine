@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-only
-# This branch is for PS4 SDK diagnostics only. The normal PS5 workflow stays on ps4-port.
+# PS4 diagnostics and experimental host build. The original workflow stays on ps4-port.
 name: PS4 14.02 diagnostic
 
 on:
@@ -44,4 +44,48 @@ jobs:
         with:
           name: ps4-14.02-diagnostics
           path: out/diagnostics/
+          if-no-files-found: error
+
+  host:
+    needs: smoke
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      SDK_REV: ec404898c2829712d9b774cbf5ee6ad5c388a949
+      LLVM_CONFIG: /usr/bin/llvm-config-18
+      PROSPERO_TARGET: ps4
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - name: Set SDK location
+        run: echo "PS4_PAYLOAD_SDK=$RUNNER_TEMP/ps4-payload-sdk" >> "$GITHUB_ENV"
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang-18 lld-18 llvm-18-dev libclang-rt-18-dev cmake ninja-build make git curl wget xz-utils patch python3 pkg-config perl
+      - name: Install pinned SDK and C++ 18 runtime
+        run: |
+          git clone https://github.com/ps4-payload-dev/sdk.git "$RUNNER_TEMP/sdk-src"
+          git -C "$RUNNER_TEMP/sdk-src" checkout --detach "$SDK_REV"
+          make -C "$RUNNER_TEMP/sdk-src" -j2 DESTDIR="$PS4_PAYLOAD_SDK" install
+          # Use the SDK's own cross-runtime recipe, matching the LLVM 18.1.8
+          # runtime required by the PS4 port instead of its older default 15.
+          sed 's/^LLVM_VER="15.0.7"$/LLVM_VER="18.1.8"/' "$RUNNER_TEMP/sdk-src/libcxx.sh" > "$RUNNER_TEMP/libcxx18.sh"
+          grep -Fx 'LLVM_VER="18.1.8"' "$RUNNER_TEMP/libcxx18.sh"
+          bash "$RUNNER_TEMP/libcxx18.sh"
+          test -f "$PS4_PAYLOAD_SDK/target/lib/libc++.a"
+          test -f "$PS4_PAYLOAD_SDK/target/lib/libc++experimental.a"
+      - name: Build PS4 dependencies and streaming host
+        run: |
+          export PROSPERO_COMMIT="${GITHUB_SHA::8}"
+          # Build only the PS4 target, preserving the upstream dependency pins.
+          bash scripts/build.sh --parallel 2
+          file out/ps4/prospero_sunshine_ps4.elf
+          llvm-readelf-18 -h out/ps4/prospero_sunshine_ps4.elf
+          (cd out/ps4 && sha256sum prospero_sunshine_ps4.elf > SHA256SUMS)
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: prosperosunshine-ps4-14.02-experimental
+          path: |
+            out/ps4/prospero_sunshine_ps4.elf
+            out/ps4/SHA256SUMS
           if-no-files-found: error

@@ -57,6 +57,20 @@ namespace {
 // first resume the daemon (pbs_inject_emergency_detach, async-signal-safe), write one crash line to host_diag.log, then
 // _exit so GoldHEN can recover. Only async-signal-safe calls are used here.
 int g_crash_fd = -1;
+
+// Keep an independent startup trail outside the normal config directory.
+// A successful payload transfer doesn't prove that C++ main() ever ran.
+// Each line is flushed by closing the file so FTP can show the last stage.
+void startup_marker(const char *stage, bool first = false) {
+    const int flags = O_WRONLY | O_CREAT | (first ? O_TRUNC : O_APPEND);
+    const int fd = open("/data/prospero-startup.txt", flags, 0644);
+    if (fd < 0) return;
+    const ssize_t result = write(fd, stage, std::strlen(stage));
+    (void)result;
+    const ssize_t newline = write(fd, "\n", 1);
+    (void)newline;
+    close(fd);
+}
 void crash_puts(const char *s) {
     if (g_crash_fd >= 0) {
         const ssize_t r = write(g_crash_fd, s, std::strlen(s));
@@ -160,11 +174,16 @@ boost::shared_ptr<klog_sink> add_klog_sink() {
 
 int main(int argc, char *argv[]) {
     // The ELF loader names every payload "payload.elf"; this is what a process list shows.
+    startup_marker("01 main entered", true);
     sceKernelSetProcessName("ProsperoSunshine");
+    startup_marker("02 process named");
     const auto klog = add_klog_sink();
+    startup_marker("03 log sink created");
     std::error_code ec;
     std::filesystem::create_directories(platf::appdata(), ec);
+    startup_marker(ec ? "04 config directory error" : "04 config directory ready");
     const uint32_t fw = kernel_get_fw_version();
+    startup_marker("05 firmware read");
     char header[160];
     std::snprintf(header, sizeof header, "ProsperoSunshine: PS4 host version=%s commit=%s firmware=%#x", PROJECT_VERSION,
                   PROJECT_VERSION_COMMIT, fw);
@@ -175,6 +194,7 @@ int main(int argc, char *argv[]) {
                 ps4_firmware_confirmed(fw) ? "confirmed" : "experimental, may be unstable");
     // Catch fatal signals: resume SceRemotePlay (so a crash can't freeze the console) and record the fault, then exit.
     install_crash_handler();
+    startup_marker("06 crash handler installed");
     // config::parse copies a template apps.json from Sunshine's assets when none exists; there are no assets on the
     // console, and the app list is fixed in process_ps4.cpp anyway.
     if (const auto apps = platf::appdata() / "apps.json"; !std::filesystem::exists(apps, ec))
@@ -197,22 +217,28 @@ int main(int argc, char *argv[]) {
         BOOST_LOG(warning) << "Firmware "sv << ps4_firmware_text(fw)
                            << " is untested and experimental; the host patches the kernel, so it may be unstable (confirmed: 14.00, 13.52, 9.00)"sv;
 
+    startup_marker("07 configuration and logging ready");
     task_pool.start(1);
     auto shutdown_event = mail::man->event<bool>(mail::shutdown);
     auto platform_guard = platf::init();
     auto proc_guard = proc::init();
     reed_solomon_init();
     auto input_guard = input::init();
+    startup_marker("08 platform and input ready; probing capture");
     if (video::probe_encoders()) {
+        startup_marker("09 video probe failed");
         BOOST_LOG(fatal) << "Video capture unavailable"sv;
         return 1;
     }
+    startup_marker("09 video probe succeeded; starting HTTP");
     if (http::init()) {
+        startup_marker("10 HTTP init failed");
         ps_diag_log("ProsperoSunshine: host HTTP interface failed to initialize\n");
         BOOST_LOG(fatal) << "HTTP interface failed to initialize"sv;
         return 1;
     }
 
+    startup_marker("10 HTTP initialized");
     const uint16_t pin_port = net::map_port(nvhttp::PORT_HTTP + 1);
     // The pairing page binds loopback only (console-local pairing and quit) unless the operator drops an empty pin_lan
     // file, which opens it to the LAN for development (ps4_deploy.sh's remote /api/quit), like control_lan on the PS5.
@@ -230,6 +256,7 @@ int main(int argc, char *argv[]) {
         ps_diag_log("ProsperoSunshine: host ready, pairing page on port %u (%s)\n", static_cast<unsigned>(pin_port),
                     pin_lan ? "LAN" : "loopback");
         // Tell the operator, on the console's own screen, that the host is up and where to pair.
+        startup_marker("11 host threads started");
         ps4_notify(pairing_notice(pin_port, pin_lan));
         // On an untested firmware, say so on the screen too: the host runs but patches the kernel, so it may be unstable.
         if (!ps4_firmware_confirmed(fw))
