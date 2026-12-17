@@ -19,7 +19,11 @@ cd "$b"
     --disable-everything --disable-autodetect --disable-programs --disable-doc --disable-network \
     --disable-x86asm --disable-debug --disable-shared --enable-static --enable-pic \
     --disable-avformat --disable-avfilter --disable-avdevice --disable-swresample \
-    --enable-avcodec --enable-avutil --enable-swscale --enable-bsf=h264_metadata,hevc_metadata
+    --enable-avcodec --enable-avutil --enable-swscale --enable-bsf=h264_metadata,hevc_metadata || {
+    # Configure summarizes failures; the log contains the actual compiler error.
+    if [[ -f ffbuild/config.log ]]; then tail -n 150 ffbuild/config.log >&2; fi
+    exit 1
+}
 make -j"$jobs"
 make install
 

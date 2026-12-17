@@ -77,6 +77,19 @@ jobs:
           bash "$RUNNER_TEMP/libcxx18.sh"
           test -f "$PS4_PAYLOAD_SDK/target/lib/libc++.a"
           test -f "$PS4_PAYLOAD_SDK/target/lib/libc++experimental.a"
+      - name: Provide C11 static_assert in the PS4 SDK
+        run: |
+          # FreeBSD 9 predates the C11 spelling in assert.h. Clang itself
+          # supports _Static_assert; keep the actual assertion enabled.
+          cat >> "$PS4_PAYLOAD_SDK/target/include/assert.h" <<'EOF'
+
+          #if !defined(__cplusplus) && defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L && __STDC_VERSION__ < 202311L
+          #ifndef static_assert
+          #define static_assert _Static_assert
+          #endif
+          #endif
+          EOF
+          printf '#include <assert.h>\nstatic_assert(sizeof(int) == 4, "C11 assertion");\n' | "$PS4_PAYLOAD_SDK/bin/orbis-clang" -std=c11 -x c -fsyntax-only -
       - name: Build PS4 dependencies and streaming host
         run: |
           export PROSPERO_COMMIT="${GITHUB_SHA::8}"
