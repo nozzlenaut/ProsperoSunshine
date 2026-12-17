@@ -29,7 +29,7 @@ make install
 
 # Headers of the internal CBS API: everything the three headers Sunshine includes pull in.
 printf '#include "libavcodec/cbs_h264.h"\n#include "libavcodec/cbs_h265.h"\n#include "libavcodec/h264_levels.h"\n' \
-    | "$sdk/bin/$tc-clang" -MM -x c -I"$s" -I"$b" - | sed 's/\$//' | tr ' ' '\n' \
+    | "$sdk/bin/$tc-clang" -nostartfiles -nodefaultlibs -MM -x c -I"$s" -I"$b" - | sed 's/\$//' | tr ' ' '\n' \
     | grep -E '\.h$' | sort -u | while read -r h; do
         rel=${h#"$s"/}; rel=${rel#"$b"/}
         mkdir -p "$prefix/include/$(dirname "$rel")"

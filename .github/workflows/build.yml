@@ -89,7 +89,10 @@ jobs:
           #endif
           #endif
           EOF
-          printf '#include <assert.h>\nstatic_assert(sizeof(int) == 4, "C11 assertion");\n' | "$PS4_PAYLOAD_SDK/bin/orbis-clang" -std=c11 -x c -fsyntax-only -
+          # Use an ordinary C file and compile-only mode: the SDK wrapper
+          # otherwise appends its binary startup object to stdin language mode.
+          printf '#include <assert.h>\nstatic_assert(sizeof(int) == 4, "C11 assertion");\n' > "$RUNNER_TEMP/c11-assert.c"
+          "$PS4_PAYLOAD_SDK/bin/orbis-clang" -std=c11 -c "$RUNNER_TEMP/c11-assert.c" -o "$RUNNER_TEMP/c11-assert.o"
       - name: Build PS4 dependencies and streaming host
         run: |
           export PROSPERO_COMMIT="${GITHUB_SHA::8}"
