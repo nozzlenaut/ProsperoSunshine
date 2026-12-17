@@ -67,6 +67,9 @@ jobs:
           git clone https://github.com/ps4-payload-dev/sdk.git "$RUNNER_TEMP/sdk-src"
           git -C "$RUNNER_TEMP/sdk-src" checkout --detach "$SDK_REV"
           make -C "$RUNNER_TEMP/sdk-src" -j2 DESTDIR="$PS4_PAYLOAD_SDK" install
+          # FreeBSD 9's umtx header assumes callers already included atomic.h.
+          # libc++ 18 includes umtx.h directly; make the header self-contained.
+          sed -i '/^#include <sys\/limits.h>/a #include <sys/types.h>\n#include <errno.h>\n#include <machine/atomic.h>' "$PS4_PAYLOAD_SDK/target/include/sys/umtx.h"
           # Use the SDK's own cross-runtime recipe, matching the LLVM 18.1.8
           # runtime required by the PS4 port instead of its older default 15.
           sed 's/^LLVM_VER="15.0.7"$/LLVM_VER="18.1.8"/' "$RUNNER_TEMP/sdk-src/libcxx.sh" > "$RUNNER_TEMP/libcxx18.sh"
