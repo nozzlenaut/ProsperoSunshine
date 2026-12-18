@@ -28,6 +28,7 @@ static int began, initialized, started;
 static uint64_t last_frame_ms;
 static uint64_t packets;
 static unsigned configured_bitrate_kbps;
+static int reused_capture;
 static uint64_t stats_since_ms, stats_bytes, stats_frames, stats_idrs;
 // Warm capture: once opened, the SceRemotePlay daemon PBS injects into is held across Moonlight streams instead of torn
 // down, because releasing it is what makes the daemon respawn (and a respawned-then-reused instance is the only one that
@@ -222,6 +223,7 @@ int ps_pbs_open(const char *log_path, unsigned bitrate_kbps, uint8_t *headers, s
     struct stat st;
     session_log = fopen(log_path, stat(log_path, &st) == 0 && st.st_size > 1024 * 1024 ? "w" : "a");
     packets = 0;
+    reused_capture = 0;
     stats_since_ms = stats_bytes = stats_frames = stats_idrs = 0;
     const uint32_t firmware_version = kernel_get_fw_version();
     if (bitrate_kbps < 1000) bitrate_kbps = 1000;
@@ -243,6 +245,7 @@ int ps_pbs_open(const char *log_path, unsigned bitrate_kbps, uint8_t *headers, s
         mark("open: warm reuse, keyframe probe");
         if (warm_headers_len <= capacity && ps_pbs_keyframe() >= 0) {
             mark("open: warm reuse ok");
+            reused_capture = 1;
             memcpy(headers, warm_headers, warm_headers_len);
             if (session_log) {
                 fprintf(session_log, "reusing warm capture (daemon held); %zu header bytes, keyframe requested\n",
@@ -301,6 +304,10 @@ int ps_pbs_open(const char *log_path, unsigned bitrate_kbps, uint8_t *headers, s
 
 unsigned ps_pbs_configured_bitrate(void) {
     return configured_bitrate_kbps;
+}
+
+int ps_pbs_reused_capture(void) {
+    return reused_capture;
 }
 
 int ps_pbs_read(void *destination, size_t capacity) {

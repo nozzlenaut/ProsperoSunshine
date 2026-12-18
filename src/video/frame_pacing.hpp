@@ -91,6 +91,12 @@ inline constexpr double wire_burst_bytes = 100e3;
 inline constexpr double ps4_wire_bytes_per_second = 25e6 / 8;
 inline constexpr double ps4_wire_burst_bytes = 4 * 1024;
 inline constexpr std::size_t ps4_max_batch_packets = 4;
+// Moonlight asks for at least two parity packets even for a one-packet frame.
+// On the low-bitrate PS4 that triples tiny frames' wire cost. One parity packet
+// can still recover the sole data packet; keep full FEC on larger frames.
+inline constexpr int ps4_min_fec_packets(int requested, std::size_t data_packets) {
+    return data_packets == 1 ? std::min(requested, 1) : requested;
+}
 inline PacingSettings ps4_pacing_settings(PacingSettings settings = {}) {
     settings = settings.checked();
     settings.burst_kb = std::min(settings.burst_kb, 4);

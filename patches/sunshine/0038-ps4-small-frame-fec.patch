@@ -1,0 +1,23 @@
+ProsperoSunshine PS4: lower wire overhead for single-packet frames
+
+Keep the client's original FEC minimum for all larger frames and leave PS5 unchanged.
+One repair packet can recover the only original packet, instead of sending two.
+
+--- a/src/stream.cpp
++++ b/src/stream.cpp
+@@ -1763,7 +1763,14 @@
+ 
+         frame_fec_latency_logger.first_point_now();
+         // If video encryption is enabled, we allocate space for the encryption header before each shard
+-        auto shards = fec::encode(current_payload, blocksize, fecPercentage, session->config.minRequiredFecPackets, session->video.cipher ? sizeof(video_packet_enc_prefix_t) : 0);
++#ifdef __ORBIS__
++        // Single-packet PS4 frames need just one repair shard. Moonlight reads
++        // the actual FEC percentage and data count from each packet header.
++        const int min_fec_packets = prospero::ps4_min_fec_packets(session->config.minRequiredFecPackets, payload_packets);
++        auto shards = fec::encode(current_payload, blocksize, fecPercentage, min_fec_packets, session->video.cipher ? sizeof(video_packet_enc_prefix_t) : 0);
++#else
++        auto shards = fec::encode(current_payload, blocksize, fecPercentage, session->config.minRequiredFecPackets, session->video.cipher ? sizeof(video_packet_enc_prefix_t) : 0);
++#endif
+         frame_fec_latency_logger.second_point_now_and_log();
+ 
+         // set FEC info now that we know for sure what our percentage will be for this frame

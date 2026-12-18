@@ -8,6 +8,7 @@
 #include "platform/ps4/pbs_backend.hpp"
 #include "platform/ps4/audio_bridge.hpp"
 #include "platform/ps4/pbs_session.h"
+#include "video/ps4_live_queue.hpp"
 #include "src/config.h"
 #include "src/file_handler.h"
 #include "src/globals.h"
@@ -17,10 +18,13 @@
 #include "src/stream.h"
 #include "src/video.h"
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <memory>
 #include <mutex>
 #include <string>
+#include <thread>
 
 using namespace std::literals;
 
@@ -63,11 +67,16 @@ capture_settings read_capture_settings() {
 // A frame for one stream's session. The session counts it until the video broadcast thread sent or dropped it, and
 // stream::session::join() waits for that (patch 0026).
 struct counted_packet final : packet_raw_generic {
-    counted_packet(std::vector<uint8_t> &&bytes, int64_t index, bool idr, stream::session_t *session)
-        : packet_raw_generic(std::move(bytes), index, idr), ref(session) {
+    counted_packet(std::vector<uint8_t> &&bytes, int64_t index, bool idr, stream::session_t *session,
+                   const std::shared_ptr<std::atomic<std::size_t>> &outstanding)
+        : packet_raw_generic(std::move(bytes), index, idr), ref(session), outstanding(outstanding) {
         channel_data = session;
+        outstanding->fetch_add(1, std::memory_order_relaxed);
     }
+    ~counted_packet() override { outstanding->fetch_sub(1, std::memory_order_relaxed); }
     stream::session::video_frame_ref_t ref;
+    // Shared ownership: the sender can destroy a packet after capture returns.
+    std::shared_ptr<std::atomic<std::size_t>> outstanding;
 };
 
 // The one stream that captures. A new stream ends the running one and waits for it to let go.
@@ -183,6 +192,45 @@ void capture(safe::mail_t mail, config_t config, stream::session_t *channel_data
     // wait for a later keyframe before it had a picture (the same reason upstream numbers the PS5 stream from 1).
     int64_t next_index = 1;
     prospero::EncodedFrame frame;
+    using clock = std::chrono::steady_clock;
+    // Reusing the encoder can replay seconds of old video (one observed stream
+    // read 1,697 frames in five seconds). Drain it without enqueueing anything.
+    // Require a short empty period, rather than treating a ring overrun as
+    // proof that every stale frame is gone. Do the same for old audio samples.
+    if (!settings.replay && ps_pbs_reused_capture()) {
+        const auto until = clock::now() + 5s;
+        std::size_t discarded = 0;
+        unsigned empty_reads = 0;
+        while (!shutdown_event->peek() && clock::now() < until && empty_reads < 3) {
+            if (audio_open) (void)ps_pbs_audio_read(audio_buf.data(), audio_buf.size());
+            const auto status = session.read(frame, 0ms);
+            if (status == prospero::CaptureStatus::frame) {
+                ++discarded;
+                empty_reads = 0;
+            } else if (status == prospero::CaptureStatus::timeout) {
+                ++empty_reads;
+                std::this_thread::sleep_for(1ms);
+            } else {
+                shutdown_event->raise(true);
+                break;
+            }
+        }
+        BOOST_LOG(info) << "PS4 capture: discarded "sv << discarded << " stale frames on warm reconnect"sv;
+        if (empty_reads < 3 && !shutdown_event->peek()) {
+            BOOST_LOG(warning) << "PS4 capture: could not drain warm backlog in 5 s; reconnect or restart the host"sv;
+            shutdown_event->raise(true);
+        }
+    }
+
+    // Bound outstanding *encoded frames*, including those held by the paced
+    // sender. If the link falls behind, recover at an IDR, not arbitrary deltas.
+    // In replay mode preserve the old behaviour for the recorded file.
+    auto outstanding = std::make_shared<std::atomic<std::size_t>>(0);
+    prospero::Ps4LiveQueue live;
+    bool requested_idr = false;
+    clock::time_point next_idr_request{};
+    auto next_stats = clock::now() + 5s;
+    std::size_t skipped = 0, peak_pending = 0;
     while (!shutdown_event->peek()) {
         if (audio_open) {
             const int a = ps_pbs_audio_read(audio_buf.data(), audio_buf.size());
@@ -192,7 +240,25 @@ void capture(safe::mail_t mail, config_t config, stream::session_t *channel_data
         }
         if (idr_events->peek()) {
             idr_events->pop();
+            requested_idr = true;
+        }
+        const auto pending = outstanding->load(std::memory_order_relaxed);
+        const auto now = clock::now();
+        // Coalesce loss-recovery requests. A keyframe storm adds large frames
+        // precisely when the link is struggling. Never lose a pending request:
+        // defer it until the cooldown and, if recovering, until the queue drains.
+        const bool recovery_request = !settings.replay && live.wants_idr(pending);
+        const bool ready = settings.replay || !live.waiting() || recovery_request;
+        if ((requested_idr || recovery_request) && ready && (settings.replay || now >= next_idr_request)) {
             if (session.request_keyframe()) BOOST_LOG(warning) << "PS4 capture: keyframe request failed"sv;
+            requested_idr = false;
+            next_idr_request = now + 300ms;
+        }
+        if (!settings.replay && now >= next_stats) {
+            BOOST_LOG(info) << "PS4 live queue: peak outstanding="sv << peak_pending
+                            << ", skipped="sv << skipped << ", waiting for IDR="sv << live.waiting();
+            peak_pending = skipped = 0;
+            next_stats = now + 5s;
         }
         const auto status = session.read(frame, 100ms);
         if (status == prospero::CaptureStatus::timeout) continue;
@@ -201,7 +267,14 @@ void capture(safe::mail_t mail, config_t config, stream::session_t *channel_data
             shutdown_event->raise(true);
             break;
         }
-        auto packet = std::make_unique<counted_packet>(std::move(frame.bytes), next_index++, frame.idr, channel_data);
+        const auto in_flight = outstanding->load(std::memory_order_relaxed);
+        if (!settings.replay && !live.admit(frame.idr, in_flight)) {
+            ++skipped;
+            peak_pending = std::max(peak_pending, in_flight);
+            continue;
+        }
+        auto packet = std::make_unique<counted_packet>(std::move(frame.bytes), next_index++, frame.idr, channel_data, outstanding);
+        peak_pending = std::max(peak_pending, outstanding->load(std::memory_order_relaxed));
         packet->frame_timestamp = frame.read_time;
         packets->raise(std::move(packet));
         frame.bytes = {};

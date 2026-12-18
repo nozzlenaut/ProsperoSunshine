@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #include "video/frame_pacing.hpp"
+#include "video/ps4_live_queue.hpp"
 #include <cassert>
 #include <chrono>
 #include <cmath>
@@ -288,6 +289,32 @@ int main() {
             total += ps4_max_batch_packets * packet;
         }
         assert(at - t0 > 95ms && at - t0 < 105ms);
+    }
+
+    // One data shard plus one repair shard can recover a one-packet frame.
+    // Do not change the client's requested FEC minimum on larger frames.
+    static_assert(ps4_min_fec_packets(2, 1) == 1);
+    static_assert(ps4_min_fec_packets(2, 2) == 2);
+    static_assert(ps4_min_fec_packets(2, 10) == 2);
+    static_assert(ps4_min_fec_packets(0, 1) == 0);
+
+    // A stream must start on an IDR. If its queue fills, finish the older
+    // frames and discard deltas until a fresh IDR can restart decoding.
+    {
+        Ps4LiveQueue live;
+        assert(live.waiting() && live.wants_idr(0));
+        assert(!live.admit(false, 0));
+        assert(live.admit(true, 0));
+        assert(!live.waiting());
+        for (std::size_t n = 1; n < Ps4LiveQueue::max_outstanding; ++n)
+            assert(live.admit(false, n));
+        assert(!live.admit(false, Ps4LiveQueue::max_outstanding));
+        assert(live.waiting() && !live.wants_idr(4));
+        assert(!live.admit(true, 3));
+        assert(live.wants_idr(1));
+        assert(!live.admit(false, 1));
+        assert(live.admit(true, 1));
+        assert(live.admit(false, 2));
     }
 
     std::cout << "frame_pacing_test: OK\n";
