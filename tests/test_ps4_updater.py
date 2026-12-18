@@ -74,6 +74,28 @@ class ReleaseTests(unittest.TestCase):
                 up.console_ip(invalid)
 
 
+class PortTests(unittest.TestCase):
+    def test_refused_is_closed_timeout_is_unknown(self):
+        with patch.object(up.socket, "create_connection", side_effect=ConnectionRefusedError):
+            self.assertIs(up.port_open("192.168.1.100", 47990), False)
+        with patch.object(up.socket, "create_connection", side_effect=TimeoutError):
+            self.assertIsNone(up.port_open("192.168.1.100", 47984))
+
+    def test_unknown_is_never_closed_without_confirmation(self):
+        self.assertFalse(up.stopped_ports((None, False, False)))
+        self.assertTrue(up.stopped_ports((None, False, False), allow_unknown=True))
+        self.assertFalse(up.stopped_ports((None, True, False), allow_unknown=True))
+
+    def test_port_report_identifies_timeout(self):
+        self.assertEqual(up.describe_ports((None, False, True)),
+                         "PS4 ports: 47984: timed out, 47989: refused, 47990: open")
+
+    def test_build_id_verifies_start_with_filtered_stream_ports(self):
+        with patch.object(up, "host_ports", return_value=(None, True, True)), \
+             patch.object(up, "status", return_value={"commit": COMMIT[:8]}):
+            self.assertTrue(up.wait_started("192.168.1.100", COMMIT))
+
+
 class LifecycleTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -96,7 +118,7 @@ class LifecycleTests(unittest.TestCase):
         events = []
         self.fetch.side_effect = lambda r, a, n, l: (events.append(n) or
                                                     (SUMS if n == "SHA256SUMS" else ELF))
-        self.stop.side_effect = lambda h: events.append("stopped")
+        self.stop.side_effect = lambda h, **kw: events.append("stopped")
         self.send.side_effect = lambda h, d: events.append("sent")
         up.update("192.168.1.100", self.log.append)
         self.assertEqual(events, ["SHA256SUMS", up.ELF_NAME, "stopped", "sent"])
@@ -140,6 +162,39 @@ class LifecycleTests(unittest.TestCase):
         with self.assertRaises(up.UpdateError):
             up.update("192.168.1.100", self.log.append)
         self.send.assert_not_called()
+
+
+    def test_filtered_ports_require_confirmation_before_send(self):
+        self.ports.return_value = (None, False, False)
+        with self.assertRaisesRegex(up.UpdateError, "could not be confirmed"):
+            up.update("192.168.1.100", self.log.append)
+        self.send.assert_not_called()
+
+    def test_filter_with_local_stop_confirmation_can_start(self):
+        self.ports.return_value = (None, False, False)
+        up.update("192.168.1.100", self.log.append, confirm_stopped=lambda: True)
+        self.stop.assert_called_once_with("192.168.1.100", allow_unknown=True)
+        self.send.assert_called_once_with("192.168.1.100", ELF)
+
+    def test_any_open_port_blocks_manual_override_when_pairing_unreachable(self):
+        self.ports.return_value = (None, True, False)
+        with self.assertRaises(up.UpdateError):
+            up.update("192.168.1.100", self.log.append, confirm_stopped=lambda: True)
+        self.send.assert_not_called()
+
+    def test_acknowledged_quit_can_tolerate_filtered_ports(self):
+        self.ports.return_value = (None, True, True)
+        up.update("192.168.1.100", self.log.append)
+        self.stop.assert_called_once_with("192.168.1.100", allow_unknown=True)
+        self.send.assert_called_once_with("192.168.1.100", ELF)
+
+    def test_newest_build_recognized_even_with_filtered_port(self):
+        self.ports.return_value = (None, True, True)
+        self.api.side_effect = None
+        self.api.return_value = {"commit": COMMIT[:8]}
+        up.update("192.168.1.100", self.log.append)
+        self.send.assert_not_called()
+        self.fetch.assert_not_called()
 
 
 if __name__ == "__main__":

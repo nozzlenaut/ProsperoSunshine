@@ -136,12 +136,26 @@ def port_open(host, port):
             return True
     except ConnectionRefusedError:
         return False
-    # Timeouts and other errors are not evidence that the old host stopped.
-    # Let those errors reach the caller instead of guessing.
+    except TimeoutError:
+        # Some PS4 network configurations silently drop closed-port probes.
+        # A timeout is UNKNOWN, not closed: require an acknowledged stop or
+        # explicit local verification before sending another payload.
+        return None
+    except OSError as exc:
+        raise OSError(f"Could not check port {port}: {exc}") from exc
 
 
 def host_ports(host):
     return tuple(port_open(host, p) for p in PORTS)
+
+
+def describe_ports(ports):
+    labels = {True: "open", False: "refused", None: "timed out"}
+    return "PS4 ports: " + ", ".join(f"{port}: {labels[state]}" for port, state in zip(PORTS, ports))
+
+
+def stopped_ports(ports, allow_unknown=False):
+    return not any(ports) and (allow_unknown or None not in ports)
 
 
 def api(host, path, method="GET"):
@@ -162,15 +176,15 @@ def status(host):
     return result if isinstance(result, dict) else None
 
 
-def wait_stopped(host, timeout=30):
+def wait_stopped(host, timeout=40, allow_unknown=False):
     end = time.monotonic() + timeout
     while time.monotonic() < end:
-        if not any(host_ports(host)):
+        if stopped_ports(host_ports(host), allow_unknown):
             # Closed listeners alone don't prove the old process exited.
             # The PS4 host's shutdown watchdog is 10 s; wait beyond it before
             # sending another payload, even after a manual stop.
             time.sleep(12)
-            if not any(host_ports(host)):
+            if stopped_ports(host_ports(host), allow_unknown):
                 return
         time.sleep(1)
     raise UpdateError("Old host did not stop. Restart the PS4 before retrying.")
@@ -190,12 +204,14 @@ def wait_started(host, commit, timeout=60):
     while time.monotonic() < deadline:
         try:
             https, http, pairing = host_ports(host)
+            if pairing:
+                info = status(host)
+                if not info or info.get("commit") != commit[:8]:
+                    raise UpdateError("Host is online, but its reported build is not the expected build.")
+                # A matching build ID confirms startup even when a firewall
+                # filters one of the separate GameStream ports.
+                return True
             if https and http:
-                if pairing:
-                    info = status(host)
-                    if not info or info.get("commit") != commit[:8]:
-                        raise UpdateError("Host is online, but its reported build is not the expected build.")
-                    return True
                 # The pairing thread may bind slightly later. Wait before
                 # treating it as a console-only page, and never claim a verified
                 # build when only the game-stream listeners are reachable.
@@ -207,24 +223,26 @@ def wait_started(host, commit, timeout=60):
         except (OSError, error.URLError):
             pass
         time.sleep(1)
-    raise UpdateError("Payload sent, but the host did not come online. Check the PS4 before retrying.")
+    raise UpdateError("Payload sent, but the host could not be verified. Check the PS4 and Moonlight before retrying.")
 
 
-def update(host, report):
+def update(host, report, confirm_stopped=lambda: False):
     host = console_ip(host)
     report("Checking GitHub for a successful PS4 build…")
     release, assets = latest_release()
     commit = release["target_commitish"]
     tag = release["tag_name"]
     report(f"Found {tag} ({commit[:8]}).")
+    report("Checking the PS4 host…")
     ports = host_ports(host)
+    report(describe_ports(ports))
     if ports[2]:
         info = status(host)
-        if info and info.get("commit") == commit[:8] and all(ports):
+        if info and info.get("commit") == commit[:8]:
             report("Already running the newest build. Nothing to update.")
             return
     elif any(ports):
-        raise UpdateError("The host is running, but its pairing page is console-only. "
+        raise UpdateError("The host is running, but its pairing page is console-only or unreachable. "
                           "Stop it in the PS4 browser at http://127.0.0.1:47990, "
                           "then click Update / Start again. To enable remote stopping, see the README's pin_lan option.")
 
@@ -240,9 +258,11 @@ def update(host, report):
 
     # Recheck after download. Don't stop anything until the replacement is verified.
     ports = host_ports(host)
+    report(describe_ports(ports))
+    allow_unknown = False
     if any(ports):
         if not ports[2]:
-            raise UpdateError("The host is running with a console-only pairing page. Stop it on the PS4 and retry.")
+            raise UpdateError("The host is running with a console-only or unreachable pairing page. Stop it on the PS4 and retry.")
         # Identify the pairing page before calling its destructive endpoint.
         pending = api(host, "pairings")
         if not isinstance(pending, list):
@@ -251,13 +271,26 @@ def update(host, report):
         result = api(host, "quit", "POST")
         if not isinstance(result, dict) or result.get("ok") is not True:
             raise UpdateError("The old host did not accept the stop request.")
-    wait_stopped(host)
+        # An acknowledged shutdown plus the watchdog delay is sufficient to
+        # tolerate filtered ports, but any open listener still blocks loading.
+        allow_unknown = True
+    elif None in ports:
+        report("No host ports responded; some timed out. Confirm Sunshine is stopped on the console.")
+        if not confirm_stopped():
+            raise UpdateError("Host state could not be confirmed. Nothing was sent to the PS4.")
+        allow_unknown = True
+    report("Waiting for the old host to be fully stopped…")
+    wait_stopped(host, allow_unknown=allow_unknown)
     report("Sending the verified payload to GoldHEN on port 9090…")
-    send_payload(host, data)
+    try:
+        send_payload(host, data)
+    except OSError as exc:
+        raise UpdateError(f"GoldHEN BinLoader on port 9090: {exc}. Make sure BinLoader is enabled; "
+                          "check whether the host started before retrying.") from exc
     report("Waiting for the PS4 host to start…")
     verified = wait_started(host, commit)
     if verified:
-        report(f"Success! {tag} is running and its commit was verified.")
+        report(f"Success! {tag} is running and its commit was verified. Test streaming in Moonlight.")
     else:
         report("Host ports are online. The pairing page is console-only, so the build ID "
                "could not be verified remotely. Check Moonlight or the PS4 pairing page.")
@@ -268,8 +301,8 @@ def gui():
     import tkinter as tk
     from tkinter import ttk, messagebox
     root = tk.Tk()
-    root.title("ProsperoSunshine – PS4 updater")
-    root.geometry("570x360")
+    root.title("ProsperoSunshine – PS4 updater 1.1")
+    root.geometry("620x400")
     root.minsize(480, 320)
     frame = ttk.Frame(root, padding=18)
     frame.pack(fill="both", expand=True)
@@ -294,9 +327,18 @@ def gui():
         log.see("end")
         log.configure(state="disabled")
 
+    def confirm_stopped():
+        # Worker waits for the main Tk thread to show the dialog. Never call Tk
+        # widgets directly from the download/network thread.
+        answer = []
+        done = threading.Event()
+        messages.put(("confirm", (answer, done)))
+        done.wait()
+        return bool(answer and answer[0])
+
     def worker(host):
         try:
-            update(host, lambda line: messages.put(("line", line)))
+            update(host, lambda line: messages.put(("line", line)), confirm_stopped)
         except Exception as exc:
             messages.put(("line", f"Update stopped: {exc}"))
         finally:
@@ -328,6 +370,18 @@ def gui():
             kind, message = messages.get_nowait()
             if kind == "line":
                 append(message)
+            elif kind == "confirm":
+                answer, done = message
+                try:
+                    answer.append(messagebox.askyesno(
+                        "Confirm Sunshine is stopped",
+                        "Some PS4 ports timed out. The updater cannot tell whether the host is stopped.\n\n"
+                        "On the PS4, open http://127.0.0.1:47990 and stop the host if the page loads. "
+                        "Also check that Moonlight cannot connect.\n\n"
+                        "Have you verified Sunshine is not running? Only choose Yes if it is stopped.",
+                        default="no"))
+                finally:
+                    done.set()
             else:
                 busy = False
                 button.configure(state="normal")
