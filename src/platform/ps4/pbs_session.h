@@ -14,7 +14,7 @@ extern "C" {
 // Opens a 720p60 capture at bitrate_kbps (clamped to PBS's 1000..15000) and writes its SPS and PPS, each behind a 4-byte
 // start code, to headers. Returns their length, or a negative step code (logged): -1 a session is open already, -2
 // firmware unsupported, -3 begin refused, -4 Init, -5 request, -6 OpenVideoEx, -7 no SPS/PPS, -8 Start. log_path: PBS's
-// own log for this session, replaced each time. On a reconnect in the same host process the SceRemotePlay daemon PBS
+// own report, appended across warm reconnects and kept open until capture is released. On a cold reconnect the daemon PBS
 // injects into may have respawned, so the whole open (after a pbs_ps4_capture_reset) is retried for up to a few seconds to
 // ride out that respawn; a prior stream no longer poisons the next, so reconnecting needs no payload reload.
 int ps_pbs_open(const char *log_path, unsigned bitrate_kbps, uint8_t *headers, size_t capacity);
@@ -24,6 +24,9 @@ int ps_pbs_open(const char *log_path, unsigned bitrate_kbps, uint8_t *headers, s
 unsigned ps_pbs_configured_bitrate(void);
 // True when this stream reopened a held encoder; queued video may be old.
 int ps_pbs_reused_capture(void);
+// Count of capture ring overruns since this client connected. The next delta
+// may depend on missing data, so the live queue must wait for an IDR.
+uint64_t ps_pbs_discontinuities(void);
 
 // The next encoded frame (Annex B) into destination: its length, 0 when none is ready, negative when the capture is lost
 // (ReadVideo failed, or no frame for 3 s). A ring overrun asks for an IDR and returns 0.
@@ -33,7 +36,7 @@ int ps_pbs_read(void *destination, size_t capacity);
 int ps_pbs_keyframe(void);
 
 // Ends the current Moonlight stream. The capture daemon is kept warm (held, not torn down) so the next stream reuses it,
-// unless the capture was lost mid-stream; only the per-stream audio and session log are closed. Returns 0, or negative if a
+// unless the capture was lost mid-stream; the audio channel and report FILE are held with it. Returns 0, or negative if a
 // release step failed on the not-warm path. Safe to call repeatedly.
 int ps_pbs_close(void);
 
@@ -42,7 +45,7 @@ int ps_pbs_close(void);
 void ps_pbs_shutdown(void);
 
 // Game audio on the running session (call after ps_pbs_open). Opens the Avcap audio channel (sceVshAvcapOpenAudioEx) with
-// the 16-byte config Remote Play itself uses (see ps_pbs_audio_open); 0 or a negative error (logged). ps_pbs_close closes it.
+// the 16-byte config Remote Play itself uses (see ps_pbs_audio_open); 0 or a negative error (logged). Held across warm reconnects.
 int ps_pbs_audio_open(void);
 // The next audio frame into destination: its length, 0 when none ready, negative on error. Raw PCM. Not thread-safe with
 // ps_pbs_read: both drive the one injection context, so call them from the same thread or serialise them.

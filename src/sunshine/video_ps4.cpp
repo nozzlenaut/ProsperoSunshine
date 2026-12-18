@@ -180,16 +180,19 @@ void capture(safe::mail_t mail, config_t config, stream::session_t *channel_data
     // (platform_ps4.cpp) drains the bridge. Avcap delivers interleaved float32 stereo at 48 kHz in [-1,1], exactly what
     // Sunshine's Opus float encoder consumes, so the samples pass through unconverted.
     bool audio_open = false;
-    std::vector<uint8_t> audio_buf;
+    // Allocate floats, not byte storage reinterpreted as floats, and pass the
+    // byte capacity to PBS. A malformed length must not overrun the buffer.
+    std::vector<float> audio_buf;
     if (!settings.replay && ps_pbs_audio_open() == 0) {
         audio_open = true;
-        audio_buf.resize(64 * 1024);
+        audio_buf.resize(64 * 1024 / sizeof(float));
         prospero::audio_bridge::open(48000u * 2u / 4u);  // ~250 ms of 48 kHz stereo float, to bound latency
         BOOST_LOG(info) << "PS4 audio: capturing game audio (float32 stereo 48 kHz)"sv;
     }
 
     // Number frames from 1: Moonlight drops frame 0, so starting at 0 would waste the opening IDR and the client would
     // wait for a later keyframe before it had a picture (the same reason upstream numbers the PS5 stream from 1).
+    const auto audio_capacity = audio_buf.size() * sizeof(float);
     int64_t next_index = 1;
     prospero::EncodedFrame frame;
     using clock = std::chrono::steady_clock;
@@ -202,7 +205,7 @@ void capture(safe::mail_t mail, config_t config, stream::session_t *channel_data
         std::size_t discarded = 0;
         unsigned empty_reads = 0;
         while (!shutdown_event->peek() && clock::now() < until && empty_reads < 3) {
-            if (audio_open) (void)ps_pbs_audio_read(audio_buf.data(), audio_buf.size());
+            if (audio_open) (void)ps_pbs_audio_read(audio_buf.data(), audio_capacity);
             const auto status = session.read(frame, 0ms);
             if (status == prospero::CaptureStatus::frame) {
                 ++discarded;
@@ -227,16 +230,16 @@ void capture(safe::mail_t mail, config_t config, stream::session_t *channel_data
     // In replay mode preserve the old behaviour for the recorded file.
     auto outstanding = std::make_shared<std::atomic<std::size_t>>(0);
     prospero::Ps4LiveQueue live;
+    std::uint64_t seen_discontinuities = settings.replay ? 0 : ps_pbs_discontinuities();
     bool requested_idr = false;
     clock::time_point next_idr_request{};
     auto next_stats = clock::now() + 5s;
     std::size_t skipped = 0, peak_pending = 0;
     while (!shutdown_event->peek()) {
         if (audio_open) {
-            const int a = ps_pbs_audio_read(audio_buf.data(), audio_buf.size());
-            if (a > 0)
-                prospero::audio_bridge::push(reinterpret_cast<const float *>(audio_buf.data()),
-                                             static_cast<size_t>(a) / sizeof(float));
+            const int a = ps_pbs_audio_read(audio_buf.data(), audio_capacity);
+            if (a > 0 && static_cast<std::size_t>(a) <= audio_capacity && a % (2 * sizeof(float)) == 0)
+                prospero::audio_bridge::push(audio_buf.data(), static_cast<std::size_t>(a) / sizeof(float));
         }
         if (idr_events->peek()) {
             idr_events->pop();
@@ -261,6 +264,14 @@ void capture(safe::mail_t mail, config_t config, stream::session_t *channel_data
             next_stats = now + 5s;
         }
         const auto status = session.read(frame, 100ms);
+        if (!settings.replay) {
+            const auto discontinuities = ps_pbs_discontinuities();
+            if (discontinuities != seen_discontinuities) {
+                live.discontinuity();
+                seen_discontinuities = discontinuities;
+                BOOST_LOG(info) << "PS4 capture: ring overrun; waiting for fresh IDR"sv;
+            }
+        }
         if (status == prospero::CaptureStatus::timeout) continue;
         if (status != prospero::CaptureStatus::frame) {
             BOOST_LOG(error) << "PS4 capture: the backend stopped ("sv << static_cast<int>(status) << "), ending the stream"sv;

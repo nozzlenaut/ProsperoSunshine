@@ -9,7 +9,7 @@
 // shaped uplink) has to queue all of it at once or drop its tail, and a dropped tail makes the client ask for the next
 // keyframe (issue 37). Small frames still go out at once: spreading them would only add latency.
 //
-// Only a client that streams over the internet is paced: Moonlight then asks for packets of 1024 bytes (1184 over IPv6,
+// On PS5, only a client that streams over the internet is paced: Moonlight then asks for packets of 1024 bytes (1184 over IPv6,
 // 32 less with video encryption) instead of 1392. A client on the LAN gets every frame as before, at Sunshine's wire limit
 // alone (WireLimiter): there the pace would only delay its keyframes. Keyframes the repository measured are 55 to 70 kB on
 // the home screen (13.00, 1080p), 169 kB in GTA III (10.20, HEVC at the QP for 35 to 47 Mbit/s) and up to 239 kB in the
@@ -34,9 +34,10 @@
 //    1080p stream at 15 Mbit/s, more than the console's 45 Mbit/s upload, and that stream lost frames in waves (up to 33
 //    requests for a new picture in 10 s). At 8 to 10 Mbit/s the same path froze much less. Twice the rate still sends a
 //    keyframe well below wire speed and gives the frames queued behind it room to catch up.
-//  - No frame leaves its last byte later than 100 ms after it reached the sender: a frame that would take longer, or that
+//  - On PS5, no frame leaves its last byte later than 100 ms after it reached the sender: a frame that would take longer, or that
 //    waited behind the stream's previous frames, goes faster. This bounds the latency the pacer can add, and with it the
-//    queue, also when the stream carries more than the client asked for.
+//    queue, also when the stream carries more than the client asked for. PS4 uses pacing on LAN too, with smaller bursts
+//    and a capped catch-up rate: a very late frame may exceed that target instead of flooding the wireless link.
 //  - The burst refills at R while the stream has nothing to send. After a keyframe it is empty, so the frames queued
 //    behind it follow at R until it has refilled (R gives 2 A per frame interval).
 // Both numbers can be set in sunshine.conf for a path that needs it (PacingSettings): a slower relay or uplink wants a
@@ -67,6 +68,9 @@ struct PacingSettings {
     static constexpr int max_burst_kb = 64;
     int pace_percent = default_pace_percent;
     int burst_kb = default_burst_kb;
+    // The PS4 must not send an overdue frame at unlimited catch-up speed.
+    // Default false preserves existing PS5 pacing and aggregate initializers.
+    bool limit_deadline_catchup = false;
 
     // Out-of-range values replaced by the defaults.
     PacingSettings checked() const {
@@ -100,6 +104,7 @@ inline constexpr int ps4_min_fec_packets(int requested, std::size_t data_packets
 inline PacingSettings ps4_pacing_settings(PacingSettings settings = {}) {
     settings = settings.checked();
     settings.burst_kb = std::min(settings.burst_kb, 4);
+    settings.limit_deadline_catchup = true;
     return settings;
 }
 
@@ -124,6 +129,7 @@ public:
         remote_ = remote;
         pace_factor_ = settings.pace_factor();
         burst_cap_ = settings.burst_cap_bytes();
+        limit_deadline_catchup_ = settings.limit_deadline_catchup;
     }
 
     double average_frame() const { return std::max(requested_frame_, measured_frame_); }
@@ -173,6 +179,11 @@ public:
                 frame_rate_ = std::numeric_limits<double>::infinity();
             else
                 frame_rate_ = std::max(r, rest / pacing_detail::seconds(left));
+            // A late frame used to go at unlimited speed, up to the global
+            // wire cap. On PS4 that can flood Wi-Fi just when it is behind.
+            // Allow modest catch-up, and let the live IDR queue shed backlog.
+            if (limit_deadline_catchup_)
+                frame_rate_ = std::min(frame_rate_, 2.0 * r);
         }
         end_ = std::isinf(frame_rate_) || rest <= 0 ? start : start + pacing_detail::duration_of(rest / frame_rate_);
         idle_from_ = end_;
@@ -211,6 +222,7 @@ public:
 private:
     int fps_ = 60;
     bool remote_ = false;
+    bool limit_deadline_catchup_ = false;
     double pace_factor_ = PacingSettings{}.pace_factor();
     double burst_cap_ = PacingSettings{}.burst_cap_bytes();
     double requested_frame_ = 0;

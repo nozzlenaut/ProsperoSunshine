@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #include "video/frame_pacing.hpp"
 #include "video/ps4_live_queue.hpp"
+#include "platform/ps4/audio_pacing.hpp"
 #include <cassert>
 #include <chrono>
 #include <cmath>
@@ -277,6 +278,27 @@ int main() {
         assert(ps4_pacing_settings({200, 64}).burst_kb == 4);
     }
 
+    // A frame that is already overdue must not revert to an unlimited burst.
+    // At 1 Mbit/s, a PS4 frame's deadline acceleration is capped at 4 Mbit/s.
+    {
+        FramePacer ps4;
+        ps4.configure(1000, 60, true, ps4_pacing_settings());
+        const auto late = t0 + 150ms;
+        ps4.begin(late, t0, 40'000, true);
+        assert(ps4.spread() > 70ms && ps4.spread() < 80ms);
+        assert(ps4.packets_due(late, 0, packet) <= ps4_max_batch_packets);
+    }
+    // After a scheduler stall, rebase audio once instead of emitting every
+    // overdue Opus packet back-to-back until the old clock catches up.
+    {
+        const auto period = 5ms;
+        const auto stalled = t0 + 200ms;
+        assert(ps4_audio_next_tick(t0, period, t0 + 1ms) == t0 + period);
+        const auto next = ps4_audio_next_tick(t0, period, stalled);
+        assert(next == stalled);
+        assert(ps4_audio_next_tick(next, period, stalled) == stalled + period);
+    }
+
     // Even if the frame pacer catches up after a scheduler stall, the PS4
     // wire budget limits sustained traffic and small batches bound the burst.
     {
@@ -315,6 +337,12 @@ int main() {
         assert(!live.admit(false, 1));
         assert(live.admit(true, 1));
         assert(live.admit(false, 2));
+        // The reader itself reported an overrun, even though the send queue
+        // was not full. Delta frames cannot be sent until a fresh IDR arrives.
+        live.discontinuity();
+        assert(live.waiting() && !live.admit(false, 0));
+        assert(live.admit(true, 0));
+        assert(live.admit(false, 1));
     }
 
     std::cout << "frame_pacing_test: OK\n";

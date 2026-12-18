@@ -21,6 +21,8 @@ public:
         return true;
     }
 
+    // The capture backend itself lost reference frames (e.g. a ring overrun).
+    void discontinuity() { waiting_ = true; }
     bool waiting() const { return waiting_; }
     // Ask for a new frame once older queued frames have mostly drained.
     bool wants_idr(std::size_t outstanding) const { return waiting_ && outstanding <= 1; }

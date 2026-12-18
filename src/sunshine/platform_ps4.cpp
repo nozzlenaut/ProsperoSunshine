@@ -4,6 +4,7 @@
 // controller, keyboard and mouse input is accepted and dropped.
 #include "net/send_retry.hpp"
 #include "platform/ps4/audio_bridge.hpp"  // float ring filled by the capture thread, drained by the game-audio mic
+#include "platform/ps4/audio_pacing.hpp"
 #include "platform/ps5/pad.h"  // native /dev/hid virtual controller, shared with the PS5 host
 #include "platform/ps4/scepad_inject.h"  // per-frame input via libScePad (the /dev/hid INSERT ioctl is rejected on PS4)
 #include "input/pad_touch.hpp"  // motion_accel/motion_gyro and the m/s²→g, deg/s→rad/s conversions (shared with the PS5 host)
@@ -274,7 +275,7 @@ public:
           period_(std::chrono::nanoseconds(1'000'000'000LL * frame_size / rate)),
           next_(std::chrono::steady_clock::now()) {}
     capture_e sample(std::vector<float> &frame_buffer) override {
-        next_ += period_;
+        next_ = prospero::ps4_audio_next_tick(next_, period_, std::chrono::steady_clock::now());
         std::this_thread::sleep_until(next_);
         frame_buffer.assign(samples_, 0.0f);
         return capture_e::ok;
@@ -297,7 +298,7 @@ public:
           period_(std::chrono::nanoseconds(1'000'000'000LL * frame_size / rate)),
           next_(std::chrono::steady_clock::now()) {}
     capture_e sample(std::vector<float> &frame_buffer) override {
-        next_ += period_;
+        next_ = prospero::ps4_audio_next_tick(next_, period_, std::chrono::steady_clock::now());
         std::this_thread::sleep_until(next_);
         frame_buffer.resize(samples_);
         prospero::audio_bridge::pull(frame_buffer.data(), samples_);

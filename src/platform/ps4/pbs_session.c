@@ -21,12 +21,15 @@
 // unquarantined, so the client's next reconnect also starts clean.
 #define PS_PBS_OPEN_DEADLINE_MS 6000u
 
+// PBS retains this FILE pointer until capture_end, including across warm reconnects.
 static FILE *session_log;
+static int stream_active;
 static void *handle;
 static void *audio_handle;
 static int began, initialized, started;
 static uint64_t last_frame_ms;
 static uint64_t packets;
+static uint64_t discontinuities;
 static unsigned configured_bitrate_kbps;
 static int reused_capture;
 static uint64_t stats_since_ms, stats_bytes, stats_frames, stats_idrs;
@@ -97,9 +100,11 @@ static int release_session(void) {
 }
 
 // Ends a Moonlight stream. The capture daemon is kept warm (Init/Open/Start held) so the next stream reuses it without a
-// teardown/respawn, unless the capture was lost mid-stream. Only the per-stream audio channel and the session log are
-// closed here; ps_pbs_shutdown does the real daemon release on host exit.
+// teardown/respawn, unless the capture was lost mid-stream. The daemon, audio channel and its report FILE stay alive
+// together; ps_pbs_shutdown does the real daemon release on host exit.
 int ps_pbs_close(void) {
+    if (!stream_active) return 0;
+    stream_active = 0;
     mark("close: begin");
     if (warm && started && handle && !capture_lost) {
         // Keep BOTH the video daemon and the audio channel warm: inject nothing into SceRemotePlay during a reconnect
@@ -111,8 +116,9 @@ int ps_pbs_close(void) {
         if (session_log) {
             fprintf(session_log, "stream end: packets=%llu, capture + audio held warm for reconnect\n",
                     (unsigned long long)packets);
-            fclose(session_log);
-            session_log = NULL;
+            // The active PBS worker still holds this same FILE* for its report.
+            // Closing it here was a use-after-close on a subsequent warm reconnect.
+            fflush(session_log);
         }
         return 0;
     }
@@ -134,8 +140,9 @@ int ps_pbs_close(void) {
 // Full daemon release, called once on host shutdown (main_ps4.cpp) so the held warm capture is handed back to the system
 // (native Remote Play can run again, and the next host load starts clean). Safe to call with nothing open.
 void ps_pbs_shutdown(void) {
-    if (!began && !started && !handle && !initialized && !audio_handle && !warm) return;
-    release_session();  // Stop/Close/Term/capture end on the warm daemon (logs only if a session log is open)
+    if (!began && !started && !handle && !initialized && !audio_handle && !warm && !session_log && !stream_active) return;
+    stream_active = 0;
+    release_session();  // Stop/Close/Term/capture end before closing its retained report
     warm = 0;
     capture_lost = 0;
     if (session_log) {
@@ -218,11 +225,15 @@ static int open_sequence(unsigned bitrate_kbps, uint8_t *headers, size_t capacit
 }
 
 int ps_pbs_open(const char *log_path, unsigned bitrate_kbps, uint8_t *headers, size_t capacity) {
-    if (session_log) return -1;  // a stream is already being set up (streams are serialised by the caller)
-    // Sessions append, so a failure isn't lost to the client's retries that follow it; past 1 MB the file starts anew.
-    struct stat st;
-    session_log = fopen(log_path, stat(log_path, &st) == 0 && st.st_size > 1024 * 1024 ? "w" : "a");
-    packets = 0;
+    if (stream_active) return -1;  // a stream is already being set up (streams are serialised by the caller)
+    stream_active = 1;
+    // Keep the same file open while a warm daemon holds it. Rotate only when
+    // opening a new report, never while a live PBS reader might still use it.
+    if (!session_log) {
+        struct stat st;
+        session_log = fopen(log_path, stat(log_path, &st) == 0 && st.st_size > 1024 * 1024 ? "w" : "a");
+    }
+    packets = discontinuities = 0;
     reused_capture = 0;
     stats_since_ms = stats_bytes = stats_frames = stats_idrs = 0;
     const uint32_t firmware_version = kernel_get_fw_version();
@@ -278,7 +289,7 @@ int ps_pbs_open(const char *log_path, unsigned bitrate_kbps, uint8_t *headers, s
     const uint64_t open_deadline = milliseconds() + PS_PBS_OPEN_DEADLINE_MS;
     int rc;
     for (unsigned attempt = 1;; ++attempt) {
-        pbs_ps4_capture_reset(session_log);
+        pbs_ps4_capture_reset(session_log ? session_log : stderr);
         rc = open_sequence(bitrate_kbps, headers, capacity);
         if (rc > 0) {
             configured_bitrate_kbps = bitrate_kbps;
@@ -310,13 +321,20 @@ int ps_pbs_reused_capture(void) {
     return reused_capture;
 }
 
+uint64_t ps_pbs_discontinuities(void) {
+    return discontinuities;
+}
+
 int ps_pbs_read(void *destination, size_t capacity) {
     if (!started) return -1;
     unsigned char info[0x40] = {0};
     // flags=1: the nonblocking ring read PBS uses; the native wait can't be cancelled.
     const int rc = pbs_ps4_read(handle, destination, capacity < PS_PBS_READ_LIMIT ? capacity : PS_PBS_READ_LIMIT, info, 1);
     if ((uint32_t)rc == PS_PBS_RING_OVERRUN) {
-        // The reader resynchronized; the frames after it need a new IDR.
+        // The reader resynchronized; notify the live queue so it discards
+        // dependent frames until an IDR, even if read() hides this event.
+        ++discontinuities;
+        ++stats_idrs;
         note("%s at packet %d, requesting IDR\n", "Avcap ring overrun", (int)packets);
         if (pbs_ps4_keyframe(handle) < 0) {
             capture_lost = 1;  // the worker no longer answers: the warm daemon died, cold-open next time
