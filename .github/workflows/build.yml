@@ -39,6 +39,15 @@ jobs:
           git clone https://github.com/ps4-payload-dev/sdk.git "$RUNNER_TEMP/sdk-src"
           git -C "$RUNNER_TEMP/sdk-src" checkout --detach "$SDK_REV"
           make -C "$RUNNER_TEMP/sdk-src" -j2 DESTDIR="$PS4_PAYLOAD_SDK" install
+      - name: Run portable PS4 streaming regression tests
+        run: |
+          mkdir -p out/portable-tests
+          for name in frame_pacing_test ps4_frame_stats_test ps4_audio_bridge_test send_retry_test keyframe_policy_test; do
+            clang++-18 -std=c++23 -Wall -Wextra -Werror -O2 -UNDEBUG -pthread -I src "tests/$name.cpp" -o "out/portable-tests/$name"
+            "out/portable-tests/$name"
+          done
+          clang-18 -std=gnu17 -Wall -Wextra -Werror -O2 -UNDEBUG -I src -I tests/ps4_pbs_stubs tests/ps4_pbs_session_test.c src/platform/ps4/pbs_session.c -o out/portable-tests/ps4_pbs_session_test
+          out/portable-tests/ps4_pbs_session_test
       - name: Build the official SDK example and our diagnostic
         run: |
           mkdir -p out/diagnostics

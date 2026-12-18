@@ -9,6 +9,7 @@
 #include "platform/ps4/audio_bridge.hpp"
 #include "platform/ps4/pbs_session.h"
 #include "video/ps4_live_queue.hpp"
+#include "video/ps4_frame_stats.hpp"
 #include "src/config.h"
 #include "src/file_handler.h"
 #include "src/globals.h"
@@ -230,6 +231,7 @@ void capture(safe::mail_t mail, config_t config, stream::session_t *channel_data
     // In replay mode preserve the old behaviour for the recorded file.
     auto outstanding = std::make_shared<std::atomic<std::size_t>>(0);
     prospero::Ps4LiveQueue live;
+    prospero::Ps4FrameTiming timing;
     std::uint64_t seen_discontinuities = settings.replay ? 0 : ps_pbs_discontinuities();
     bool requested_idr = false;
     clock::time_point next_idr_request{};
@@ -260,6 +262,13 @@ void capture(safe::mail_t mail, config_t config, stream::session_t *channel_data
         if (!settings.replay && now >= next_stats) {
             BOOST_LOG(info) << "PS4 live queue: peak outstanding="sv << peak_pending
                             << ", skipped="sv << skipped << ", waiting for IDR="sv << live.waiting();
+            BOOST_LOG(info) << "PS4 frame timing: captured="sv << timing.frames
+                            << ", IDRs="sv << timing.idrs << ", largest frame="sv << timing.max_bytes
+                            << " bytes, read gap avg/p95/max="sv << timing.average_us() / 1000.0
+                            << '/' << timing.p95_us() / 1000.0 << '/' << timing.max_us / 1000.0
+                            << " ms, short gaps (<8 ms)="sv << timing.short_gaps
+                            << ", long gaps (>=33.334 ms)="sv << timing.long_gaps;
+            timing.reset_window();
             peak_pending = skipped = 0;
             next_stats = now + 5s;
         }
@@ -278,6 +287,7 @@ void capture(safe::mail_t mail, config_t config, stream::session_t *channel_data
             shutdown_event->raise(true);
             break;
         }
+        if (!settings.replay) timing.observe(frame.read_time, frame.bytes.size(), frame.idr);
         const auto in_flight = outstanding->load(std::memory_order_relaxed);
         if (!settings.replay && !live.admit(frame.idr, in_flight)) {
             ++skipped;
@@ -294,3 +304,4 @@ void capture(safe::mail_t mail, config_t config, stream::session_t *channel_data
     session.stop();
 }
 }
+

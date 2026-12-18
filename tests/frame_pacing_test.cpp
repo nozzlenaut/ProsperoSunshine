@@ -288,6 +288,33 @@ int main() {
         assert(ps4.spread() > 70ms && ps4.spread() < 80ms);
         assert(ps4.packets_due(late, 0, packet) <= ps4_max_batch_packets);
     }
+    // A PS4 frame that is already in flight when the scheduler stalls
+    // must not dump its whole overdue packet budget into Wi-Fi on resuming.
+    for (std::uint32_t kbps : {1000u, 3000u, 5000u, 10000u, 15000u}) {
+        FramePacer ps4;
+        ps4.configure(kbps, 60, true, ps4_pacing_settings());
+        assert(ps4.rate() <= ps4_wire_bytes_per_second);
+        ps4.begin(t0, t0, 300'000, true);
+        const auto initial = ps4.packets_due(t0, 0, packet);
+        assert(initial > 0 && initial <= ps4_max_batch_packets);
+        auto sent = initial * packet;
+        const auto stalled = t0 + 150ms;
+        const auto overdue = ps4.packets_due(stalled, sent, packet);
+        assert(overdue > 0 && overdue <= ps4_max_batch_packets);
+        sent += overdue * packet;
+        assert(ps4.due(sent) > stalled);
+        assert(ps4.packets_due(stalled, sent, packet) == 0);
+    }
+    // Requested rates above the PS4 wire ceiling do not plan impossible
+    // frame deadlines. An ordinary 3–5 Mbps stream can still keep cadence.
+    for (std::uint32_t kbps : {1000u, 3000u, 5000u, 10000u}) {
+        FramePacer ps4;
+        ps4.configure(kbps, 60, true, ps4_pacing_settings());
+        auto at = t0;
+        const auto bytes = static_cast<std::size_t>(kbps * 1000.0 / 8 / 60 * 1.25);
+        for (int i = 0; i < 60; ++i, at += 16667us)
+            assert(send_frame(ps4, at, at, bytes, false) < 16667us);
+    }
     // After a scheduler stall, rebase audio once instead of emitting every
     // overdue Opus packet back-to-back until the old clock catches up.
     {
@@ -348,3 +375,4 @@ int main() {
     std::cout << "frame_pacing_test: OK\n";
     return 0;
 }
+

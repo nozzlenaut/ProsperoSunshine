@@ -15,7 +15,7 @@
 static FILE *report;
 static int report_fd = -1;
 static int video_handle, audio_handle;
-static int begins, ends, keyframes, overrun;
+static int begins, ends, keyframes, overrun, frame_ready, audio_ready;
 
 static void report_write(void) {
     assert(report);
@@ -64,10 +64,16 @@ int pbs_ps4_info(void *handle, unsigned type, void *out, size_t size) {
     return 1;
 }
 int pbs_ps4_read(void *handle, void *out, size_t size, void *info, int flags) {
-    assert(handle == &video_handle && out && size && info && flags == 1);
+    assert(handle == &video_handle && out && size && !info && flags == 1);
     if (overrun) {
         overrun = 0;
         return (int)0x80a70004u;
+    }
+    if (frame_ready) {
+        frame_ready = 0;
+        assert(size >= 8);
+        memset(out, 0x65, 8);
+        return 8;
     }
     return 0;
 }
@@ -83,7 +89,13 @@ int pbs_ps4_audio_open(void **handle, const void *config, size_t size) {
     return 0;
 }
 int pbs_ps4_audio_read(void *handle, void *out, size_t size, void *info) {
-    assert(handle == &audio_handle && out && size && info);
+    assert(handle == &audio_handle && out && size && !info);
+    if (audio_ready) {
+        audio_ready = 0;
+        assert(size >= 8);
+        memset(out, 0, 8);
+        return 8;
+    }
     return 0;
 }
 int pbs_ps4_audio_close(void *handle) {
@@ -100,6 +112,9 @@ int main(void) {
     assert(ps_pbs_open(path, 1000, headers, sizeof headers) == 10);
     assert(ps_pbs_configured_bitrate() == 1000 && !ps_pbs_reused_capture());
     assert(ps_pbs_audio_open() == 0);
+    frame_ready = audio_ready = 1;
+    assert(ps_pbs_read(frame, sizeof frame) == 8 && frame[0] == 0x65);
+    assert(ps_pbs_audio_read(frame, sizeof frame) == 8 && frame[0] == 0);
     assert(ps_pbs_open(path, 3000, headers, sizeof headers) == -1);
     const int held_fd = report_fd;
     overrun = 1;
@@ -130,3 +145,4 @@ int main(void) {
     assert(unlink(path) == 0);
     puts("ps4_pbs_session_test: OK");
 }
+

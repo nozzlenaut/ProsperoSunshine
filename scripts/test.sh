@@ -50,6 +50,8 @@ run_test stream_list_test
 run_test capture_mode_test
 run_test channel_choice_test
 run_test frame_pacing_test
+run_test ps4_frame_stats_test
+run_test ps4_audio_bridge_test -pthread
 run_test keyframe_policy_test
 run_test send_retry_test
 run_test channel_map_test
@@ -85,3 +87,4 @@ run_test privacy_leak_test "$root/app/src/psapp/diag.cpp" -I "$root/out/include"
 run_test web_settings_test "$root/app/src/psapp/conf.cpp" "$root/app/src/psapp/settings_layout.cpp" -I "$root/out/include"
 # A new or changed log statement that can hold an address or a name must be looked at (and have a sample in privacy_leak_test).
 bash "$root/scripts/check_log_sites.sh"
+

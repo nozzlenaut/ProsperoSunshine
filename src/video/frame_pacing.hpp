@@ -9,7 +9,7 @@
 // shaped uplink) has to queue all of it at once or drop its tail, and a dropped tail makes the client ask for the next
 // keyframe (issue 37). Small frames still go out at once: spreading them would only add latency.
 //
-// On PS5, only a client that streams over the internet is paced: Moonlight then asks for packets of 1024 bytes (1184 over IPv6,
+// Only a client that streams over the internet is paced: Moonlight then asks for packets of 1024 bytes (1184 over IPv6,
 // 32 less with video encryption) instead of 1392. A client on the LAN gets every frame as before, at Sunshine's wire limit
 // alone (WireLimiter): there the pace would only delay its keyframes. Keyframes the repository measured are 55 to 70 kB on
 // the home screen (13.00, 1080p), 169 kB in GTA III (10.20, HEVC at the QP for 35 to 47 Mbit/s) and up to 239 kB in the
@@ -34,10 +34,9 @@
 //    1080p stream at 15 Mbit/s, more than the console's 45 Mbit/s upload, and that stream lost frames in waves (up to 33
 //    requests for a new picture in 10 s). At 8 to 10 Mbit/s the same path froze much less. Twice the rate still sends a
 //    keyframe well below wire speed and gives the frames queued behind it room to catch up.
-//  - On PS5, no frame leaves its last byte later than 100 ms after it reached the sender: a frame that would take longer, or that
+//  - No frame leaves its last byte later than 100 ms after it reached the sender: a frame that would take longer, or that
 //    waited behind the stream's previous frames, goes faster. This bounds the latency the pacer can add, and with it the
-//    queue, also when the stream carries more than the client asked for. PS4 uses pacing on LAN too, with smaller bursts
-//    and a capped catch-up rate: a very late frame may exceed that target instead of flooding the wireless link.
+//    queue, also when the stream carries more than the client asked for.
 //  - The burst refills at R while the stream has nothing to send. After a keyframe it is empty, so the frames queued
 //    behind it follow at R until it has refilled (R gives 2 A per frame interval).
 // Both numbers can be set in sunshine.conf for a path that needs it (PacingSettings): a slower relay or uplink wants a
@@ -142,7 +141,10 @@ public:
     // Bytes per second for the part of a frame beyond the burst; 0 before the stream is known (no pacing then).
     double rate() const {
         const double r = pace_factor_ * average_frame() * fps_;
-        return r > 0 ? std::min(wire_bytes_per_second, r) : 0.0;
+        // The PS4 has a separate, lower physical wire limiter. Do not plan
+        // a stream faster than the limiter can deliver.
+        const auto cap = limit_deadline_catchup_ ? ps4_wire_bytes_per_second : wire_bytes_per_second;
+        return r > 0 ? std::min(cap, r) : 0.0;
     }
 
     // A frame of `bytes` on the wire (FEC and headers included), which reached the sender at `arrival`, starts now at
@@ -183,7 +185,7 @@ public:
             // wire cap. On PS4 that can flood Wi-Fi just when it is behind.
             // Allow modest catch-up, and let the live IDR queue shed backlog.
             if (limit_deadline_catchup_)
-                frame_rate_ = std::min(frame_rate_, 2.0 * r);
+                frame_rate_ = std::min({frame_rate_, 2.0 * r, ps4_wire_bytes_per_second});
         }
         end_ = std::isinf(frame_rate_) || rest <= 0 ? start : start + pacing_detail::duration_of(rest / frame_rate_);
         idle_from_ = end_;
@@ -200,13 +202,27 @@ public:
     }
 
     // How many packets of `packet_bytes`, from byte `sent` on, are due at `now`: at least 1 once the next one is due.
-    std::size_t packets_due(time_point now, std::size_t sent, std::size_t packet_bytes) const {
+    std::size_t packets_due(time_point now, std::size_t sent, std::size_t packet_bytes) {
         if (packet_bytes == 0) return 0;
         const double s = static_cast<double>(sent);
         if (s >= bytes_) return 0;
         const double left = bytes_ - s;
         const auto all = static_cast<std::size_t>((left + packet_bytes - 1) / packet_bytes);
         if (std::isinf(frame_rate_)) return all;
+        // The deadline rate cap only applies when a frame begins. If the
+        // scheduler stalls halfway through a frame, its old due times can
+        // otherwise let many overdue batches catch up at the global wire rate.
+        // For PS4, rebase an overdue schedule to at most one ordinary batch
+        // after a real stall; tolerate small wake-up jitter for throughput.
+        if (limit_deadline_catchup_ && sent > 0 && all > ps4_max_batch_packets) {
+            const auto batch_due = due(sent + (ps4_max_batch_packets - 1) * packet_bytes);
+            if (now > batch_due + std::chrono::milliseconds(2)) {
+                const auto shift = now - batch_due;
+                start_ += shift;
+                end_ += shift;
+                idle_from_ += shift;
+            }
+        }
         // Half a byte of slack for rounding: a packet is due at the time due() gives for it.
         const double allowed = burst_ + std::max(0.0, pacing_detail::seconds(now - start_)) * frame_rate_ + 0.5;
         if (s > allowed) return 0;
@@ -283,3 +299,4 @@ private:
 };
 
 }
+

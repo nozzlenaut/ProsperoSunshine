@@ -327,9 +327,11 @@ uint64_t ps_pbs_discontinuities(void) {
 
 int ps_pbs_read(void *destination, size_t capacity) {
     if (!started) return -1;
-    unsigned char info[0x40] = {0};
+    // The pinned PBS exported reader still supplies native Avcap with its own
+    // metadata scratch buffer when info is NULL. We do not consume that opaque
+    // metadata, so skip copying it back from SceRemotePlay on every frame.
     // flags=1: the nonblocking ring read PBS uses; the native wait can't be cancelled.
-    const int rc = pbs_ps4_read(handle, destination, capacity < PS_PBS_READ_LIMIT ? capacity : PS_PBS_READ_LIMIT, info, 1);
+    const int rc = pbs_ps4_read(handle, destination, capacity < PS_PBS_READ_LIMIT ? capacity : PS_PBS_READ_LIMIT, NULL, 1);
     if ((uint32_t)rc == PS_PBS_RING_OVERRUN) {
         // The reader resynchronized; notify the live queue so it discards
         // dependent frames until an IDR, even if read() hides this event.
@@ -419,8 +421,8 @@ int ps_pbs_audio_open(void) {
 
 int ps_pbs_audio_read(void *destination, size_t capacity) {
     if (!audio_handle) return -1;
-    unsigned char info[0x40] = {0};
-    return pbs_ps4_audio_read(audio_handle, destination, capacity, info);
+    // Audio uses the same exported reader; it also needs no returned metadata.
+    return pbs_ps4_audio_read(audio_handle, destination, capacity, NULL);
 }
 
 void ps_pbs_audio_close(void) {
@@ -430,3 +432,4 @@ void ps_pbs_audio_close(void) {
     mark("audio_close: done");
     audio_handle = NULL;
 }
+

@@ -122,6 +122,28 @@ reconnect as you like — the host holds the capture warm, so reconnecting is qu
 
 Video packets are paced on local networks as well as remote paths, with smaller bursts and a 25 Mbit/s wire safety limit. For a first test, set Moonlight to 720p60 and 1 Mbps **before** starting a fresh host. The PBS encoder keeps its original bitrate setting during warm reconnects; a full console reboot and payload reload is the safest way to apply a new bitrate. `pbs_capture.log` reports the configured bitrate and measured H.264 output; `sunshine.log` reports outgoing datagrams accepted by the local socket and local drops/retries every five seconds while streaming. Socket acceptance is not proof of client delivery. The PS4 sender caps deadline-driven catch-up to twice its normal pace rather than reverting to an unlimited burst for an already-late frame. Audio timing also rebases after a scheduler stall. Warm reconnects keep the capture report open until the underlying daemon is actually released, and capture ring overruns require a fresh IDR before forwarding deltas. This experimental branch also bounds outstanding live H.264 frames to six, recovers from discarded deltas only at a new IDR, drains cached video after a warm reconnect, and uses one parity packet instead of two for single-packet frames. Larger frames keep their original FEC. At the very lowest bitrates this lowers packet overhead, at the cost of less loss tolerance for tiny frames; if a warm backlog cannot be drained within five seconds, reconnect or restart the host.
 
+### Measuring Wi-Fi performance
+
+Start with Moonlight at 720p60 and 1 Mbps, then try 3 Mbps and 5 Mbps.
+Disconnect Moonlight before reloading the host; in Windows updater 1.2,
+check **Restart even when up to date** to apply the next client's bitrate.
+Leave the build number blank for the latest release, or enter a recent
+published build number (such as 16) for comparison or rollback.
+Warm reconnects still keep the native encoder's previous bitrate.
+
+The PS4 sender now aligns its planned rate with the 25 Mbit/s wire limit
+and rebases overdue in-frame packet schedules after scheduler stalls
+instead of dumping queued batches at once. This favors smoother traffic
+over maximum catch-up speed. The capture wrapper skips unused exported
+PBS metadata copies, and the game-audio bridge uses fixed circular storage
+instead of repeatedly moving the samples in memory.
+
+Alongside the existing queue and UDP metrics, `sunshine.log` reports capture
+read-gap average, p95 (upper-bound estimate), maximum, short/long gaps,
+IDR count and largest frame size every five seconds. These measure timing at
+the host's read boundary, not native encoder PTS, client rendering or network RTT.
+Use them together with Moonlight's performance overlay to isolate stutter.
+
 ## Known limits
 
 - **The console's own Remote Play does not work while the host runs.** The host holds the SceRemotePlay service for

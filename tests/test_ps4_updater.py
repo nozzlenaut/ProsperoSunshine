@@ -34,6 +34,12 @@ class ReleaseTests(unittest.TestCase):
         chosen, _ = up.select_release(releases)
         self.assertEqual(chosen["tag_name"], "ps4-14.02-build-16-2")
 
+    def test_previous_build_can_be_selected(self):
+        chosen, _ = up.select_release([release(16), release(17), release(16, 2)], 16)
+        self.assertEqual(chosen["tag_name"], "ps4-14.02-build-16-2")
+        with self.assertRaisesRegex(up.UpdateError, "build #15"):
+            up.select_release([release(16)], 15)
+
     def test_incomplete_release_rejected(self):
         partial = release(17)
         partial["assets"][0]["state"] = "new"
@@ -195,6 +201,14 @@ class LifecycleTests(unittest.TestCase):
         up.update("192.168.1.100", self.log.append)
         self.send.assert_not_called()
         self.fetch.assert_not_called()
+
+
+    def test_force_restart_reloads_current_build(self):
+        self.api.side_effect = lambda h, p, m="GET": (
+            {"commit": COMMIT[:8]} if p == "status" else [] if p == "pairings" else {"ok": True})
+        up.update("192.168.1.100", self.log.append, force_restart=True)
+        self.api.assert_any_call("192.168.1.100", "quit", "POST")
+        self.send.assert_called_once_with("192.168.1.100", ELF)
 
 
 if __name__ == "__main__":

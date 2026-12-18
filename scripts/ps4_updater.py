@@ -61,7 +61,7 @@ def read_limited(opener, url, limit, headers=None, method="GET", timeout=20):
     return data
 
 
-def select_release(releases):
+def select_release(releases, build_number=None):
     """Select by build number/attempt, never GitHub's PS5/default release."""
     candidates = []
     for release in releases:
@@ -70,23 +70,27 @@ def select_release(releases):
         if (not match or release.get("draft") or not release.get("prerelease")
                 or not re.fullmatch(r"[0-9a-f]{40}", commit)):
             continue
+        if build_number is not None and int(match.group(1)) != build_number:
+            continue
         assets = {a.get("name"): a for a in release.get("assets", [])
                   if a.get("state") == "uploaded"}
         if ELF_NAME not in assets or "SHA256SUMS" not in assets:
             continue
         candidates.append((tuple(map(int, match.groups())), release, assets))
     if not candidates:
+        if build_number is not None:
+            raise UpdateError(f"No published PS4 experimental build #{build_number} found.")
         raise UpdateError("No published PS4 experimental builds found yet.")
     _, release, assets = max(candidates, key=lambda item: item[0])
     return release, assets
 
 
-def latest_release():
+def latest_release(build_number=None):
     # The release list also includes prereleases, unlike /releases/latest.
     releases = json.loads(read_limited(github, RELEASES + "?per_page=100", 8 * 1024 * 1024, HEADERS))
     if not isinstance(releases, list):
         raise UpdateError("Unexpected GitHub release response.")
-    return select_release(releases)
+    return select_release(releases, build_number)
 
 
 def download_asset(release, assets, name, limit):
@@ -226,10 +230,10 @@ def wait_started(host, commit, timeout=60):
     raise UpdateError("Payload sent, but the host could not be verified. Check the PS4 and Moonlight before retrying.")
 
 
-def update(host, report, confirm_stopped=lambda: False):
+def update(host, report, confirm_stopped=lambda: False, force_restart=False, build_number=None):
     host = console_ip(host)
     report("Checking GitHub for a successful PS4 build…")
-    release, assets = latest_release()
+    release, assets = latest_release(build_number)
     commit = release["target_commitish"]
     tag = release["tag_name"]
     report(f"Found {tag} ({commit[:8]}).")
@@ -239,8 +243,10 @@ def update(host, report, confirm_stopped=lambda: False):
     if ports[2]:
         info = status(host)
         if info and info.get("commit") == commit[:8]:
-            report("Already running the newest build. Nothing to update.")
-            return
+            if not force_restart:
+                report("Already running the selected build. Nothing to update.")
+                return
+            report("Restart requested; reloading the current build.")
     elif any(ports):
         raise UpdateError("The host is running, but its pairing page is console-only or unreachable. "
                           "Stop it in the PS4 browser at http://127.0.0.1:47990, "
@@ -301,8 +307,8 @@ def gui():
     import tkinter as tk
     from tkinter import ttk, messagebox
     root = tk.Tk()
-    root.title("ProsperoSunshine – PS4 updater 1.1")
-    root.geometry("620x400")
+    root.title("ProsperoSunshine – PS4 updater 1.2")
+    root.geometry("620x490")
     root.minsize(480, 320)
     frame = ttk.Frame(root, padding=18)
     frame.pack(fill="both", expand=True)
@@ -312,6 +318,13 @@ def gui():
     ttk.Label(frame, text="PS4 IP address").pack(anchor="w")
     ip = ttk.Entry(frame)
     ip.pack(fill="x", pady=(4, 12))
+    ttk.Label(frame, text="Build number (blank = latest; enter an older number to roll back)").pack(anchor="w")
+    build_entry = ttk.Entry(frame)
+    build_entry.pack(fill="x", pady=(4, 12))
+    restart_requested = tk.BooleanVar(value=False)
+    restart_box = ttk.Checkbutton(frame, text="Restart even when up to date (apply new bitrate)",
+                                  variable=restart_requested)
+    restart_box.pack(anchor="w", pady=(0, 8))
     settings = Path.home() / "ProsperoSunshine" / "console.txt"
     try:
         ip.insert(0, console_ip(settings.read_text()))
@@ -336,9 +349,9 @@ def gui():
         done.wait()
         return bool(answer and answer[0])
 
-    def worker(host):
+    def worker(host, force_restart, build_number):
         try:
-            update(host, lambda line: messages.put(("line", line)), confirm_stopped)
+            update(host, lambda line: messages.put(("line", line)), confirm_stopped, force_restart, build_number)
         except Exception as exc:
             messages.put(("line", f"Update stopped: {exc}"))
         finally:
@@ -351,8 +364,13 @@ def gui():
         except UpdateError as exc:
             messagebox.showerror("PS4 updater", str(exc))
             return
-        if not messagebox.askokcancel("Update / Start", "Install the latest experimental PS4 build? "
-                                      "This may interrupt streaming."):
+        build_text = build_entry.get().strip()
+        if build_text and not re.fullmatch(r"[1-9][0-9]{0,8}", build_text):
+            messagebox.showerror("PS4 updater", "Enter a valid build number, or leave it blank for the latest.")
+            return
+        build_number = int(build_text) if build_text else None
+        target = f"experimental PS4 build #{build_number}" if build_number else "the latest experimental PS4 build"
+        if not messagebox.askokcancel("Update / Start", f"Install {target}? This may interrupt streaming."):
             return
         try:
             settings.parent.mkdir(parents=True, exist_ok=True)
@@ -362,7 +380,9 @@ def gui():
         busy = True
         button.configure(state="disabled")
         ip.configure(state="disabled")
-        threading.Thread(target=worker, args=(host,), daemon=True).start()
+        restart_box.configure(state="disabled")
+        build_entry.configure(state="disabled")
+        threading.Thread(target=worker, args=(host, restart_requested.get(), build_number), daemon=True).start()
 
     def poll():
         nonlocal busy
@@ -386,6 +406,8 @@ def gui():
                 busy = False
                 button.configure(state="normal")
                 ip.configure(state="normal")
+                restart_box.configure(state="normal")
+                build_entry.configure(state="normal")
         root.after(100, poll)
 
     def close():
