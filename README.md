@@ -69,6 +69,37 @@ The host keeps its state — identity, paired clients, `sunshine.conf` — in `/
 shows a notification on the console telling you it is up and where to pair. To replace a running host, stop it first
 ("Stop host" on the pairing page): a second ELF cannot bind the ports and exits, leaving the old host running.
 
+### One-click updates from Windows (experimental branch)
+
+Download **ProsperoSunshine-PS4-Updater.exe** once from the most recent
+[PS4 experimental prerelease](https://github.com/nozzlenaut/ProsperoSunshine/releases).
+Enable GoldHEN's BinLoader (TCP 9090), open the updater on a Windows PC on the
+same LAN, enter the PS4's IP address, and click **Update / Start**.
+
+The updater selects the newest successfully published build of this branch,
+downloads its ELF and SHA-256 checksum over GitHub HTTPS, verifies the file,
+and stops and reloads the host over the LAN. It remembers your console IP and
+keeps each verified download in `~/ProsperoSunshine/builds/`. No USB drive,
+PS4 Internet access, or GitHub login is required. Existing pairing and
+configuration files are left alone. The updater does not update GoldHEN or
+console firmware. Active streams will end during an update.
+
+For automatic stopping of a running host, enable the `pin_lan` option described
+below on a trusted LAN. Otherwise stop the host from the PS4's own browser first;
+the updater can still start the new build. The updater waits for the previous
+host's shutdown watchdog before sending a new payload and checks the new build
+ID when the LAN pairing page is available. If the page is console-only, it can
+only verify that the GameStream ports are online. Do not run two updater
+instances against the same console.
+
+The Windows executable is unsigned and experimental. If Windows warns about
+it, verify the source and build in this repository before proceeding. To run
+the same source directly with Python 3 and Tk:
+
+```sh
+python scripts/ps4_updater.py
+```
+
 ## Pairing
 
 By default the pairing page is reachable **only on the console itself** (bound to loopback), so no one else on the network

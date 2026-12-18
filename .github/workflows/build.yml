@@ -191,3 +191,51 @@ jobs:
             out/ps4/prospero_sunshine_ps4.elf
             out/ps4/SHA256SUMS
           if-no-files-found: error
+
+  windows_updater:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Test the updater
+        run: python -m unittest discover -s tests -p test_ps4_updater.py -v
+      - name: Build a standalone updater for Windows
+        run: |
+          python -m pip install pyinstaller==6.12.0
+          python -m PyInstaller --noconfirm --onefile --windowed --name ProsperoSunshine-PS4-Updater scripts/ps4_updater.py
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: ps4-windows-updater
+          path: dist/ProsperoSunshine-PS4-Updater.exe
+          if-no-files-found: error
+
+  publish_experimental:
+    needs: [host, windows_updater]
+    if: github.ref == 'refs/heads/ps4-14.02-test'
+    runs-on: ubuntu-24.04
+    # Only the publishing job can write releases. The build jobs remain read-only.
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: prosperosunshine-ps4-14.02-experimental
+          path: release
+      - uses: actions/download-artifact@v4
+        with:
+          name: ps4-windows-updater
+          path: release
+      - name: Publish the verified build as an experimental prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd release
+          sha256sum -c SHA256SUMS
+          tag="ps4-14.02-build-${GITHUB_RUN_NUMBER}-${GITHUB_RUN_ATTEMPT}"
+          gh release create "$tag" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --prerelease --latest=false --title "PS4 experimental build ${GITHUB_RUN_NUMBER} (${GITHUB_RUN_ATTEMPT})" \
+            --notes "Experimental PS4 14.02 branch. Source commit: ${GITHUB_SHA}. Hardware testing is not implied by a successful build." \
+            prospero_sunshine_ps4.elf SHA256SUMS ProsperoSunshine-PS4-Updater.exe

@@ -116,6 +116,11 @@ void run_pin_page(std::stop_token stop, uint16_t port, bool lan, std::function<v
         SimpleWeb::CaseInsensitiveMultimap headers{{"Content-Type", "text/html; charset=utf-8"}, {"Cache-Control", "no-store"}};
         response->write(SimpleWeb::StatusCode::success_ok, page, headers);
     });
+    // The LAN updater checks that the exact new build came back online after reloading.
+    server.resource["^/api/status$"]["GET"] = lan_only([](response_t response, request_t) {
+        send_json(response, SimpleWeb::StatusCode::success_ok,
+                  {{"version", PROJECT_VERSION}, {"commit", PROJECT_VERSION_COMMIT}});
+    });
     server.resource["^/api/pairings$"]["GET"] = lan_only([](response_t response, request_t) {
         auto list = nlohmann::json::array();
         for (const auto &p : nvhttp::get_pending_pairings()) list.push_back({{"id", p.id}, {"name", p.name}, {"address", p.address}});
