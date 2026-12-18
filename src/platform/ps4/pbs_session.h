@@ -19,6 +19,10 @@ extern "C" {
 // ride out that respawn; a prior stream no longer poisons the next, so reconnecting needs no payload reload.
 int ps_pbs_open(const char *log_path, unsigned bitrate_kbps, uint8_t *headers, size_t capacity);
 
+// The bitrate requested when the *current encoder* was opened, not the
+// latest client's request. A warm reconnect does not reconfigure the encoder.
+unsigned ps_pbs_configured_bitrate(void);
+
 // The next encoded frame (Annex B) into destination: its length, 0 when none is ready, negative when the capture is lost
 // (ReadVideo failed, or no frame for 3 s). A ring overrun asks for an IDR and returns 0.
 int ps_pbs_read(void *destination, size_t capacity);

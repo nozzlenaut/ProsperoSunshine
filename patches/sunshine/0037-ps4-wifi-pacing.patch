@@ -1,0 +1,52 @@
+ProsperoSunshine PS4: use small, paced UDP batches on local Wi-Fi
+
+The PS4 screen capture can be much faster than its wireless link can queue.
+Enable the existing frame pacer for all PS4 streams, use the real 60 fps capture
+rate, and add a conservative wire budget for catch-up traffic. The PS5 path
+is unchanged. The warm encoder is not restarted here.
+
+--- a/src/stream.cpp
++++ b/src/stream.cpp
+@@ -1616,7 +1616,12 @@
+     constexpr std::size_t max_held_frames = 32;
+     std::deque<paced_frame_t> held;
+     // Sunshine's own limit over all sessions: about 80% of 1 Gbit/s, in steps of about 1 ms.
+-    prospero::WireLimiter wire;
++#ifdef __ORBIS__
++    // Protect a PS4 Wi-Fi link from catch-up bursts as well as ordinary frames.
++    prospero::WireLimiter wire(prospero::ps4_wire_bytes_per_second, prospero::ps4_wire_burst_bytes);
++#else
++    prospero::WireLimiter wire;
++#endif
+ 
+     // FEC, headers and encryption for one frame, as before, into a frame the pacer sends.
+     const auto prepare = [&](video::packet_raw_t &packet, session_t *session) -> paced_frame_t {
+@@ -1825,7 +1830,13 @@
+       if (!frame.started) {
+         // The console delivers 30 or 60 fps (video_ps5.cpp); a client may ask for more.
+         const auto &monitor = session->config.monitor;
+-        pacer.configure(monitor.bitrate > 0 ? (std::uint32_t) monitor.bitrate : 0, monitor.framerate > 0 && monitor.framerate <= 30 ? 30 : 60, prospero::remote_packet_size(session->config.packetsize), prospero::PacingSettings {config::ps5.internet_pace_percent, config::ps5.internet_burst_kb});
++#ifdef __ORBIS__
++        // PBS always produces 720p60, even when Moonlight asks for 30 fps. Pace local clients too.
++        const auto kbps = static_cast<std::uint32_t>(monitor.bitrate > 0 ? std::clamp<int>(monitor.bitrate, 1000, 15000) : 10000);
++        pacer.configure(kbps, 60, true, prospero::ps4_pacing_settings({config::ps5.internet_pace_percent, config::ps5.internet_burst_kb}));
++#else
++        pacer.configure(monitor.bitrate > 0 ? (std::uint32_t) monitor.bitrate : 0, monitor.framerate > 0 && monitor.framerate <= 30 ? 30 : 60, prospero::remote_packet_size(session->config.packetsize), prospero::PacingSettings {config::ps5.internet_pace_percent, config::ps5.internet_burst_kb});
++#endif
+         pacer.begin(now, frame.arrival, frame.bytes, frame.idr);
+         frame.started = true;
+         if (pacer.spread() > std::chrono::steady_clock::duration::zero()) {
+@@ -1844,7 +1855,12 @@
+       // Generic Segmentation Offload on Linux can't do more than 64.
+-      const std::size_t send_batch_size = std::max<std::size_t>(1, std::min<std::size_t>(64, 64 * 1024 / shards.blocksize));
++#ifdef __ORBIS__
++      // The PS4 uses sendmsg per datagram, not PC-style hardware batching.
++      const std::size_t send_batch_size = prospero::ps4_max_batch_packets;
++#else
++      const std::size_t send_batch_size = std::max<std::size_t>(1, std::min<std::size_t>(64, 64 * 1024 / shards.blocksize));
++#endif
+       std::size_t count = std::clamp<std::size_t>(pacer.packets_due(now, frame.sent, packet_bytes), 1, send_batch_size);
+       count = std::min(count, shards.size() - frame.shard);
+ 
+       auto batch_info = platf::batched_send_info_t {
+         shards.headers.begin(),

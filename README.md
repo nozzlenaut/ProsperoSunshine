@@ -87,6 +87,10 @@ host.
 Pick **"PS4 Screen"** in Moonlight and start. You get 720p60 H.264, stereo game audio and one controller. Disconnect and
 reconnect as you like — the host holds the capture warm, so reconnecting is quick and never needs the payload reloaded.
 
+## Wi-Fi troubleshooting (PS4 experimental branch)
+
+Video packets are paced on local networks as well as remote paths, with smaller bursts and a 25 Mbit/s wire safety limit. For a first test, set Moonlight to 720p60 and 1 Mbps **before** starting a fresh host. The PBS encoder keeps its original bitrate setting during warm reconnects; a full console reboot and payload reload is the safest way to apply a new bitrate. `pbs_capture.log` reports the configured bitrate and measured H.264 output; `sunshine.log` reports outgoing datagrams accepted by the local socket and local drops/retries every five seconds while streaming. Socket acceptance is not proof of client delivery.
+
 ## Known limits
 
 - **The console's own Remote Play does not work while the host runs.** The host holds the SceRemotePlay service for

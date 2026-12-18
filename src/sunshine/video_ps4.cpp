@@ -158,8 +158,13 @@ void capture(safe::mail_t mail, config_t config, stream::session_t *channel_data
     }
     if (settings.replay)
         BOOST_LOG(info) << "PS4 capture: replaying "sv << settings.file.string() << " at "sv << settings.fps << " fps"sv;
-    else
-        BOOST_LOG(info) << "PS4 capture: screen capture open, 1280x720@60, "sv << kbps << " kbit/s"sv;
+    else {
+        const unsigned configured = ps_pbs_configured_bitrate();
+        BOOST_LOG(info) << "PS4 capture: screen capture open, 1280x720@60, requested "sv << kbps
+                        << " kbit/s, encoder configured "sv << configured << " kbit/s"sv;
+        if (configured != kbps)
+            BOOST_LOG(warning) << "PS4 capture: bitrate unchanged on warm reconnect; restart the host or reboot the console to apply the new bitrate"sv;
+    }
 
     // Game audio: open the PBS audio channel and feed each ReadAudio frame into the audio bridge, all on this capture
     // thread — audio and video reads share one injection context and must not run concurrently (pbs_session.h). The mic

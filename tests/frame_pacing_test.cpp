@@ -262,6 +262,34 @@ int main() {
         assert(at - t0 > 8ms && at - t0 < 11ms);
     }
 
+    // PS4 uses pacing on LAN as well: a 30 kB keyframe on a 1 Mbit/s stream
+    // must not leave the socket as a single burst.
+    {
+        FramePacer ps4;
+        ps4.configure(1000, 60, true, ps4_pacing_settings());
+        assert(ps4.paces());
+        assert(ps4.burst_bytes() == 4096);
+        ps4.begin(t0, t0, 30'000, true);
+        assert(ps4.packets_due(t0, 0, packet) <= ps4_max_batch_packets);
+        assert(ps4.spread() > 50ms && ps4.spread() <= max_frame_delay);
+        assert(ps4_pacing_settings({200, 2}).burst_kb == 2);
+        assert(ps4_pacing_settings({200, 64}).burst_kb == 4);
+    }
+
+    // Even if the frame pacer catches up after a scheduler stall, the PS4
+    // wire budget limits sustained traffic and small batches bound the burst.
+    {
+        WireLimiter ps4(ps4_wire_bytes_per_second, ps4_wire_burst_bytes);
+        auto at = t0;
+        std::size_t total = 0;
+        while (total < 312'500) {
+            at = ps4.due(at);
+            ps4.sent(at, ps4_max_batch_packets * packet);
+            total += ps4_max_batch_packets * packet;
+        }
+        assert(at - t0 > 95ms && at - t0 < 105ms);
+    }
+
     std::cout << "frame_pacing_test: OK\n";
     return 0;
 }

@@ -86,6 +86,17 @@ inline constexpr std::chrono::milliseconds max_frame_delay{100};
 inline constexpr double wire_bytes_per_second = 100e6;
 inline constexpr double wire_burst_bytes = 100e3;
 
+// PS4 Wi-Fi can be much slower than the gigabit LAN assumed by Sunshine.
+// Keep even catch-up traffic bounded; the capture itself is at most 15 Mbit/s.
+inline constexpr double ps4_wire_bytes_per_second = 25e6 / 8;
+inline constexpr double ps4_wire_burst_bytes = 4 * 1024;
+inline constexpr std::size_t ps4_max_batch_packets = 4;
+inline PacingSettings ps4_pacing_settings(PacingSettings settings = {}) {
+    settings = settings.checked();
+    settings.burst_kb = std::min(settings.burst_kb, 4);
+    return settings;
+}
+
 namespace pacing_detail {
 inline double seconds(std::chrono::steady_clock::duration d) { return std::chrono::duration<double>(d).count(); }
 // Rounded up, so that a packet is due no earlier than its byte's time.
@@ -229,9 +240,13 @@ public:
     using clock = std::chrono::steady_clock;
     using time_point = clock::time_point;
 
+    // The PS5/PC defaults are unchanged; PS4 supplies its smaller wire budget.
+    explicit WireLimiter(double rate = wire_bytes_per_second, double burst = wire_burst_bytes)
+        : rate_(rate), burst_(burst), tokens_(burst) {}
+
     time_point due(time_point now) const {
         const double tokens = tokens_at(now);
-        return tokens >= 0 ? now : now + pacing_detail::duration_of(-tokens / wire_bytes_per_second);
+        return tokens >= 0 ? now : now + pacing_detail::duration_of(-tokens / rate_);
     }
     void sent(time_point now, std::size_t bytes) {
         tokens_ = tokens_at(now) - static_cast<double>(bytes);
@@ -240,10 +255,12 @@ public:
 
 private:
     double tokens_at(time_point now) const {
-        if (at_ == time_point{}) return wire_burst_bytes;
-        return std::min(wire_burst_bytes, tokens_ + std::max(0.0, pacing_detail::seconds(now - at_)) * wire_bytes_per_second);
+        if (at_ == time_point{}) return burst_;
+        return std::min(burst_, tokens_ + std::max(0.0, pacing_detail::seconds(now - at_)) * rate_);
     }
-    double tokens_ = wire_burst_bytes;
+    double rate_;
+    double burst_;
+    double tokens_;
     time_point at_{};
 };
 

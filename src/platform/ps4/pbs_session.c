@@ -27,6 +27,8 @@ static void *audio_handle;
 static int began, initialized, started;
 static uint64_t last_frame_ms;
 static uint64_t packets;
+static unsigned configured_bitrate_kbps;
+static uint64_t stats_since_ms, stats_bytes, stats_frames, stats_idrs;
 // Warm capture: once opened, the SceRemotePlay daemon PBS injects into is held across Moonlight streams instead of torn
 // down, because releasing it is what makes the daemon respawn (and a respawned-then-reused instance is the only one that
 // re-opens cleanly). A reconnect then reuses the live capture — re-sending the cached SPS/PPS and asking for a keyframe —
@@ -88,6 +90,7 @@ static int release_session(void) {
         pbs_ps4_capture_end();
         began = 0;
     }
+    configured_bitrate_kbps = 0;
     mark("release: done");
     return failed;
 }
@@ -219,6 +222,7 @@ int ps_pbs_open(const char *log_path, unsigned bitrate_kbps, uint8_t *headers, s
     struct stat st;
     session_log = fopen(log_path, stat(log_path, &st) == 0 && st.st_size > 1024 * 1024 ? "w" : "a");
     packets = 0;
+    stats_since_ms = stats_bytes = stats_frames = stats_idrs = 0;
     const uint32_t firmware_version = kernel_get_fw_version();
     if (bitrate_kbps < 1000) bitrate_kbps = 1000;
     if (bitrate_kbps > 15000) bitrate_kbps = 15000;
@@ -243,6 +247,9 @@ int ps_pbs_open(const char *log_path, unsigned bitrate_kbps, uint8_t *headers, s
             if (session_log) {
                 fprintf(session_log, "reusing warm capture (daemon held); %zu header bytes, keyframe requested\n",
                         warm_headers_len);
+                fprintf(session_log, "encoder configured=%u kbps, new request=%u kbps%s\n",
+                        configured_bitrate_kbps, bitrate_kbps,
+                        configured_bitrate_kbps != bitrate_kbps ? " (unchanged until cold start)" : "");
                 fflush(session_log);
             }
             last_frame_ms = milliseconds();
@@ -271,6 +278,7 @@ int ps_pbs_open(const char *log_path, unsigned bitrate_kbps, uint8_t *headers, s
         pbs_ps4_capture_reset(session_log);
         rc = open_sequence(bitrate_kbps, headers, capacity);
         if (rc > 0) {
+            configured_bitrate_kbps = bitrate_kbps;
             // Cache the parameter sets and hold this daemon warm for the next stream.
             if ((size_t)rc <= sizeof warm_headers) {
                 memcpy(warm_headers, headers, (size_t)rc);
@@ -289,6 +297,10 @@ int ps_pbs_open(const char *log_path, unsigned bitrate_kbps, uint8_t *headers, s
     }
     ps_pbs_close();
     return rc;
+}
+
+unsigned ps_pbs_configured_bitrate(void) {
+    return configured_bitrate_kbps;
 }
 
 int ps_pbs_read(void *destination, size_t capacity) {
@@ -319,6 +331,23 @@ int ps_pbs_read(void *destination, size_t capacity) {
         }
         ++packets;
         last_frame_ms = milliseconds();
+        // Measure actual H.264 output independently of the advertised bitrate.
+        // This is encoder data before FEC, RTP and audio overhead.
+        if (!stats_since_ms) stats_since_ms = last_frame_ms;
+        stats_bytes += (uint64_t)rc;
+        ++stats_frames;
+        const uint64_t elapsed = last_frame_ms - stats_since_ms;
+        if (elapsed >= 5000) {
+            if (session_log) {
+                fprintf(session_log, "capture stats: %llu frames in %llu ms, H264=%llu kbps, keyframe requests=%llu, configured=%u kbps\n",
+                        (unsigned long long)stats_frames, (unsigned long long)elapsed,
+                        (unsigned long long)(stats_bytes * 8 / elapsed),
+                        (unsigned long long)stats_idrs, configured_bitrate_kbps);
+                fflush(session_log);
+            }
+            stats_since_ms = last_frame_ms;
+            stats_bytes = stats_frames = stats_idrs = 0;
+        }
         return rc;
     }
     if (milliseconds() - last_frame_ms > 3000) {
@@ -331,6 +360,7 @@ int ps_pbs_read(void *destination, size_t capacity) {
 
 int ps_pbs_keyframe(void) {
     if (!started) return -1;
+    ++stats_idrs;
     const int rc = pbs_ps4_keyframe(handle);
     if (rc < 0) note("%s -> %08x\n", "Keyframe", rc);
     return rc < 0 ? -1 : 0;

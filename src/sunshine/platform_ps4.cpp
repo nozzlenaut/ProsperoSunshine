@@ -18,7 +18,9 @@
 #include <pthread_np.h>
 #include <sys/socket.h>
 #include <unistd.h>
+#include <algorithm>
 #include <cerrno>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <mutex>
@@ -155,7 +157,9 @@ int send_once(int fd, const sockaddr_storage &to, socklen_t to_len, const char *
     msg.msg_namelen = to_len;
     msg.msg_iov = iov;
     msg.msg_iovlen = count;
-    return sendmsg(fd, &msg, 0) >= 0 ? 0 : errno;
+    // Never let a saturated Wi-Fi send block the video broadcast thread indefinitely.
+    // The bounded EAGAIN/ENOBUFS retry loop below handles backpressure instead.
+    return sendmsg(fd, &msg, MSG_DONTWAIT) >= 0 ? 0 : errno;
 }
 
 // A full send buffer on a nonblocking socket: give the NIC a moment instead of dropping, 100 steps of 100 us per batch
@@ -181,10 +185,45 @@ void note_dropped(const prospero::SendBatchResult &result) {
     dropped = batches = 0;
     error = 0;
 }
+
+// Successful sendmsg() only means the socket accepted a datagram, not that
+// it reached Moonlight. Log both successes and local failures to distinguish
+// send-buffer pressure from drops after the socket.
+void note_video_send(const prospero::SendBatchResult &result, std::size_t packet_bytes,
+                     std::chrono::steady_clock::time_point started) {
+    using clock = std::chrono::steady_clock;
+    struct counters {
+        clock::time_point since{}, last{};
+        std::uint64_t sent = 0, lost = 0, bytes = 0, waits = 0, max_us = 0;
+    };
+    static counters stats;
+    static std::mutex mutex;
+    std::lock_guard lock(mutex);
+    const auto now = clock::now();
+    if (stats.since == clock::time_point{} || started - stats.last > 3s) {
+        stats = {};
+        stats.since = started;
+    }
+    stats.last = now;
+    stats.sent += result.sent;
+    stats.lost += result.dropped;
+    stats.bytes += result.sent * packet_bytes;
+    stats.waits += result.waits;
+    const auto us = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(now - started).count());
+    stats.max_us = std::max(stats.max_us, us);
+    const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(now - stats.since).count();
+    if (ms < 5000) return;
+    BOOST_LOG(info) << "PS4 UDP video: accepted="sv << stats.sent << ", local drops="sv << stats.lost
+                    << ", retry waits="sv << stats.waits << ", socket output="sv << stats.bytes * 8 / ms
+                    << " kbit/s, longest batch="sv << stats.max_us << " us"sv;
+    stats = {};
+    stats.since = stats.last = now;
+}
 }
 
 // Always true: Sunshine reads false as "no batched send here" and would send the whole batch again packet by packet.
 bool send_batch(const batched_send_info_t &info) {
+    const auto started = std::chrono::steady_clock::now();
     sockaddr_storage to;
     const socklen_t to_len = to_sockaddr(info.target_address, info.target_port, to);
     const auto result = prospero::send_with_retries(
@@ -198,6 +237,7 @@ bool send_batch(const batched_send_info_t &info) {
         },
         send_wait);
     if (result.dropped) note_dropped(result);
+    note_video_send(result, info.header_size + info.payload_size, started);
     return true;
 }
 
