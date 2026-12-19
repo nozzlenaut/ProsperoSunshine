@@ -67,9 +67,9 @@
     <string name="preferences_logs_title">Session Logs</string>
     <string name="preferences_logs_summary">Collected log files from previous sessions for debugging</string>
     <string name="preferences_export_settings_title">Export Settings</string>
-    <string name="preferences_export_settings_summary">Warning: These resulting file can contain your secret Remote Play keys! Do not share them.</string>
+    <string name="preferences_export_settings_summary">Export an unencrypted backup of console pairing keys. Keep it private.</string>
     <string name="preferences_import_settings_title">Import Settings</string>
-    <string name="preferences_import_settings_summary">Import Settings from JSON</string>
+    <string name="preferences_import_settings_summary">Add new console pairings from a trusted JSON backup.</string>
     <string name="preferences_registered_hosts_summary">Currently registered: %d</string>
     <string name="preferences_resolution_title">Resolution</string>
     <string name="preferences_fps_title">FPS</string>
@@ -161,4 +161,5 @@
     <string name="settings_import_confirm">Import pairing keys from this trusted file? %1$d registered consoles and %2$d manual addresses. Existing entries are preserved.</string>
     <string name="settings_import_complete">Pairings imported</string>
     <string name="settings_log_share_warning">Diagnostic logs can include console names, network addresses and activity. Review the file before sharing it publicly.</string>
+    <string name="stream_resume_paused">Stream paused — Resume</string>
 </resources>

@@ -11,7 +11,7 @@ import java.util.regex.Pattern
 
 fun fileProviderAuthority(context: Context) = context.packageName + ".fileprovider"
 private const val baseDirName = "session_logs" // must be in sync with filepaths.xml
-private val dateFormat = SimpleDateFormat("yyyy-MM-dd_HH-mm-ss-SSS", Locale.US)
+private fun dateFormat() = SimpleDateFormat("yyyy-MM-dd_HH-mm-ss-SSS", Locale.US).apply { isLenient = false }
 private const val filePrefix = "chiaki_session_"
 private const val filePostfix = ".log"
 private val fileRegex = Regex("$filePrefix(.*)$filePostfix")
@@ -20,14 +20,14 @@ private const val keepLogFilesCount = 5
 class LogFile private constructor(val logManager: LogManager, val filename: String)
 {
 	val date = fileRegex.matchEntire(filename)?.groupValues?.get(1)?.let {
-		dateFormat.parse(it)
+		dateFormat().parse(it)
 	} ?: throw IllegalArgumentException()
 
 	val file get() = File(logManager.baseDir, filename)
 
 	companion object
 	{
-		fun fromFilename(logManager: LogManager, filename: String) = try { LogFile(logManager, filename) } catch(e: IllegalArgumentException) { null }
+		fun fromFilename(logManager: LogManager, filename: String) = try { LogFile(logManager, filename) } catch(e: IllegalArgumentException) { null } catch(e: java.text.ParseException) { null }
 	}
 }
 
@@ -55,7 +55,7 @@ class LogManager(context: Context)
 		}
 
 		val date = Date()
-		val filename = "$filePrefix${dateFormat.format(date)}$filePostfix"
+		val filename = "$filePrefix${dateFormat().format(date)}$filePostfix"
 		return LogFile.fromFilename(this, filename)!!
 	}
 }

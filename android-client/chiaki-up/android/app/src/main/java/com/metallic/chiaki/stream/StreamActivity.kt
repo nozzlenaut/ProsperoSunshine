@@ -73,6 +73,10 @@ class StreamActivity : AppCompatActivity(), View.OnSystemUiVisibilityChangeListe
 		viewModel.input.controllerPresenceChanged = viewModel::updateControllerPresence
 		viewModel.input.refreshControllerPresence()
 		binding.sessionMenuButton.setOnClickListener { showSessionMenu() }
+		binding.resumePausedButton.setOnClickListener {
+			viewModel.userPaused = false
+			viewModel.session.resume()
+		}
 		var syncingControls = false
 		viewModel.onScreenControlsEnabled.observe(this, Observer {
 			syncingControls = true
@@ -357,6 +361,26 @@ class StreamActivity : AppCompatActivity(), View.OnSystemUiVisibilityChangeListe
 			if(dialog === menu) dialog = null
 			if(!isFinishing) hideSystemUI()
 		}
+		// Some Android gamepads emit BUTTON_A/B rather than DPAD_CENTER/BACK.
+		menu.setOnKeyListener { _, keyCode, event ->
+			when(keyCode)
+			{
+				KeyEvent.KEYCODE_BUTTON_A -> {
+					if(event.action == KeyEvent.ACTION_UP)
+					{
+						val list = menu.listView
+						val pos = list?.selectedItemPosition?.takeIf { it >= 0 } ?: 0
+						if(list != null) list.performItemClick(list.selectedView, pos, list.adapter.getItemId(pos))
+					}
+					true
+				}
+				KeyEvent.KEYCODE_BUTTON_B -> {
+					if(event.action == KeyEvent.ACTION_UP) menu.dismiss()
+					true
+				}
+				else -> false
+			}
+		}
 		menu.show()
 	}
 
@@ -379,6 +403,7 @@ class StreamActivity : AppCompatActivity(), View.OnSystemUiVisibilityChangeListe
 
 	private fun showOverlay()
 	{
+		binding.overlay.animate().cancel()
 		binding.overlay.isVisible = true
 		binding.overlay.animate()
 			.alpha(1.0f)
@@ -442,6 +467,7 @@ class StreamActivity : AppCompatActivity(), View.OnSystemUiVisibilityChangeListe
 			resetStats()
 		}
 		binding.progressBar.visibility = if(state == StreamStateConnecting) View.VISIBLE else View.GONE
+		binding.resumePausedButton.isVisible = viewModel.userPaused && state == StreamStateIdle
 
 		when(state)
 		{
@@ -564,9 +590,9 @@ class StreamActivity : AppCompatActivity(), View.OnSystemUiVisibilityChangeListe
 			if(event.action == KeyEvent.ACTION_UP) showSessionMenu()
 			return true
 		}
-		return (::viewModel.isInitialized && dialog == null && viewModel.input.dispatchKeyEvent(event)) || super.dispatchKeyEvent(event)
+		return (::viewModel.isInitialized && dialog == null && !viewModel.userPaused && viewModel.input.dispatchKeyEvent(event)) || super.dispatchKeyEvent(event)
 	}
-	override fun onGenericMotionEvent(event: MotionEvent) = (::viewModel.isInitialized && dialog == null && viewModel.input.onGenericMotionEvent(event)) || super.onGenericMotionEvent(event)
+	override fun onGenericMotionEvent(event: MotionEvent) = (::viewModel.isInitialized && dialog == null && !viewModel.userPaused && viewModel.input.onGenericMotionEvent(event)) || super.onGenericMotionEvent(event)
 }
 
 enum class TransformMode

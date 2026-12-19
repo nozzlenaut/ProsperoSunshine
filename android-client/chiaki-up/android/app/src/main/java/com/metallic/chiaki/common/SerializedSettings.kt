@@ -68,8 +68,8 @@ data class SerializedSettings(
 			db.manualHostDao().getAll().firstOrError()
 		) { registeredHosts, manualHosts ->
 			SerializedSettings(
-				registeredHosts.map { SerializedRegisteredHost(it) },
-				manualHosts.map {  manualHost ->
+				registeredHosts.distinctBy { it.serverMac }.map { SerializedRegisteredHost(it) },
+				manualHosts.distinctBy { it.host }.map { manualHost ->
 					SerializedManualHost(
 						manualHost.host,
 						manualHost.registeredHost?.let { registeredHostId ->
@@ -125,8 +125,10 @@ fun exportSettingsToUri(activity: Activity, uri: Uri): Disposable
 {
 	return exportAllSettings(getDatabase(activity))
 		.map { json ->
+			val bytes = json.toByteArray(Charsets.UTF_8)
+			require(bytes.size <= MAX_SETTINGS_BYTES)
 			activity.contentResolver.openOutputStream(uri, "wt")?.use {
-				it.write(json.toByteArray(Charsets.UTF_8))
+				it.write(bytes)
 			} ?: throw IOException("Unable to open selected document")
 			true
 		}
