@@ -27,6 +27,8 @@ android {
         targetSdkVersion 35
         versionCode 1
         versionName "0.1.0-dev"
+        // Retroid Pocket G2 and contemporary 64-bit Android devices.
+        ndk { abiFilters "arm64-v8a" }
         externalNativeBuild {
             cmake {
                 arguments "-DCHIAKI_ENABLE_TESTS=OFF",

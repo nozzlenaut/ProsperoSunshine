@@ -18,7 +18,7 @@ if(ANDROID_ABI)
 		set(OPENSSL_OS_COMPILER "android-x86_64")
 	endif()
 
-	set(OPENSSL_CONFIG_EXTRA_ARGS "-D__ANDROID_API__=${ANDROID_NATIVE_API_LEVEL}")
+	set(OPENSSL_CONFIG_EXTRA_ARGS "-D__ANDROID_API__=${CMAKE_SYSTEM_VERSION}")
 	get_filename_component(ANDROID_NDK_BIN_PATH "${CMAKE_C_COMPILER}" DIRECTORY)
 	set(OPENSSL_BUILD_ENV "ANDROID_NDK_HOME=${ANDROID_NDK}" "PATH=${ANDROID_NDK_BIN_PATH}:$ENV{PATH}")
 else()
@@ -33,20 +33,17 @@ endif()
 
 find_program(MAKE_EXE NAMES gmake make)
 ExternalProject_Add(OpenSSL-ExternalProject
-		URL https://www.openssl.org/source/openssl-1.1.1s.tar.gz
-		URL_HASH SHA256=c5ac01e760ee6ff0dab61d6b2bbd30146724d063eb322180c6f18a6f74e4b6aa
+		URL https://github.com/openssl/openssl/releases/download/openssl-3.5.10/openssl-3.5.10.tar.gz
+		URL_HASH SHA256=809c73022dfbda5dc7c6c6908cb838d59cbbace61c02f4e6b5cbf0b3c456ca03
 		INSTALL_DIR "${OPENSSL_INSTALL_DIR}"
+		BUILD_BYPRODUCTS "${OPENSSL_INSTALL_DIR}/lib/libcrypto.a"
 		CONFIGURE_COMMAND ${CMAKE_COMMAND} -E env ${OPENSSL_BUILD_ENV}
-			"<SOURCE_DIR>/Configure" "--prefix=<INSTALL_DIR>" no-shared ${OPENSSL_CONFIG_EXTRA_ARGS} "${OPENSSL_OS_COMPILER}"
+			"<SOURCE_DIR>/Configure" "--prefix=<INSTALL_DIR>" --libdir=lib no-shared no-module no-tests no-legacy -fPIC ${OPENSSL_CONFIG_EXTRA_ARGS} "${OPENSSL_OS_COMPILER}"
 		BUILD_COMMAND ${CMAKE_COMMAND} -E env ${OPENSSL_BUILD_ENV} "${MAKE_EXE}" -j4 build_libs
 		INSTALL_COMMAND ${CMAKE_COMMAND} -E env ${OPENSSL_BUILD_ENV} "${MAKE_EXE}" install_dev)
 
 add_library(OpenSSL_Crypto INTERFACE)
 add_dependencies(OpenSSL_Crypto OpenSSL-ExternalProject)
-if(${CMAKE_VERSION} VERSION_GREATER_EQUAL "3.13.0")
-	target_link_directories(OpenSSL_Crypto INTERFACE "${OPENSSL_INSTALL_DIR}/lib")
-else()
-	link_directories("${OPENSSL_INSTALL_DIR}/lib")
-endif()
-target_link_libraries(OpenSSL_Crypto INTERFACE crypto)
+# Link the archive explicitly so Android can never resolve an unrelated libcrypto.
+target_link_libraries(OpenSSL_Crypto INTERFACE "${OPENSSL_INSTALL_DIR}/lib/libcrypto.a" ${CMAKE_DL_LIBS})
 target_include_directories(OpenSSL_Crypto INTERFACE "${OPENSSL_INSTALL_DIR}/include")

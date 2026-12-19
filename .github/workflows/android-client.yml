@@ -1,12 +1,43 @@
-name: Prospero Remote Android (manual only)
+name: Prospero Remote Android
 
 on:
   workflow_dispatch:
+  push:
+    branches: ['chiaki-up-android']
+    paths:
+      - 'android-client/**'
+      - '.github/workflows/android-client.yml'
 
 permissions:
   contents: read
 
+concurrency:
+  group: prospero-android-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
+  native-regression:
+    if: github.ref_name == 'chiaki-up-android'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          submodules: false
+      - name: Install native build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake ninja-build gcc g++ git make perl python3 python3-protobuf protobuf-compiler
+      - name: Initialize pinned native dependencies
+        run: bash android-client/scripts/bootstrap-submodules.sh --with-tests
+      - name: Build with updated OpenSSL and test protocol regressions
+        working-directory: android-client/chiaki-up
+        run: |
+          cmake -S . -B build-regression -G Ninja -DCMAKE_BUILD_TYPE=Debug -DCHIAKI_ENABLE_TESTS=ON -DCHIAKI_ENABLE_GUI=OFF -DCHIAKI_ENABLE_CLI=OFF -DCHIAKI_ENABLE_SETSU=OFF -DCHIAKI_ENABLE_ANDROID=OFF -DCHIAKI_ENABLE_FFMPEG_DECODER=OFF -DCHIAKI_ENABLE_PI_DECODER=OFF -DCHIAKI_LIB_ENABLE_OPUS=OFF -DCHIAKI_USE_SYSTEM_JERASURE=OFF -DCHIAKI_USE_SYSTEM_NANOPB=OFF -DCHIAKI_LIB_OPENSSL_EXTERNAL_PROJECT=ON
+          cmake --build build-regression --parallel 4
+          ctest --test-dir build-regression --output-on-failure
+
   android-debug:
     if: github.ref_name == 'chiaki-up-android'
     runs-on: ubuntu-24.04
@@ -26,14 +57,23 @@ jobs:
         run: sdkmanager "platforms;android-35" "build-tools;35.0.0" "ndk;29.0.14206865" "cmake;3.22.1"
       - name: Initialize pinned native dependencies
         run: bash android-client/scripts/bootstrap-submodules.sh
-      - name: Build Android test APK
+      - name: Compile Android application
+        working-directory: android-client/chiaki-up/android
+        run: ./gradlew --no-daemon :app:compileDebugKotlin
+      - name: Build Android test APK (ARM64)
         working-directory: android-client/chiaki-up/android
         run: ./gradlew --no-daemon :app:assembleDebug
-      - name: Record APK hash
-        working-directory: android-client/chiaki-up/android/app/build/outputs/apk/debug
-        run: sha256sum ./*.apk > SHA256SUMS
+      - name: Verify and stage APK
+        shell: bash
+        run: |
+          mkdir -p android-artifacts
+          cp android-client/chiaki-up/android/app/build/outputs/apk/debug/app-debug.apk android-artifacts/Prospero-Remote-0.1.0-dev-arm64.apk
+          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --verbose android-artifacts/*.apk
+          "$ANDROID_HOME/build-tools/35.0.0/zipalign" -c -P 16 -v 4 android-artifacts/*.apk
+          unzip -l android-artifacts/*.apk | grep 'lib/arm64-v8a/libchiaki-jni.so'
+          cd android-artifacts && sha256sum ./*.apk > SHA256SUMS
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: prospero-remote-android-debug
-          path: android-client/chiaki-up/android/app/build/outputs/apk/debug/
+          path: android-artifacts/
           if-no-files-found: error

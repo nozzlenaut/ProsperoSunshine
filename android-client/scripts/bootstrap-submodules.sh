@@ -6,7 +6,9 @@ root="$(git rev-parse --show-toplevel)"
 vendor=android-client/chiaki-up
 modules="$root/$vendor/.gitmodules"
 
-for rel in third-party/nanopb third-party/jerasure third-party/gf-complete android/app/src/main/cpp/oboe; do
+deps=(third-party/nanopb third-party/jerasure third-party/gf-complete android/app/src/main/cpp/oboe)
+if [[ "${1:-}" == "--with-tests" ]]; then deps+=(test/munit); fi
+for rel in "${deps[@]}"; do
     url="$(git config -f "$modules" --get "submodule.$rel.url")"
     entry="$(git -C "$root" ls-tree HEAD -- "$vendor/$rel")"
     read -r mode type sha _ <<< "$entry"
