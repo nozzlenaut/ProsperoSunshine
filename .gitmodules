@@ -1,0 +1,18 @@
+[submodule "android-client/chiaki-up/test/munit"]
+	path = android-client/chiaki-up/test/munit
+	url = https://github.com/nemequ/munit.git
+[submodule "android-client/chiaki-up/third-party/nanopb"]
+	path = android-client/chiaki-up/third-party/nanopb
+	url = https://github.com/nanopb/nanopb.git
+[submodule "android-client/chiaki-up/third-party/jerasure"]
+	path = android-client/chiaki-up/third-party/jerasure
+	url = https://git.sr.ht/~thestr4ng3r/jerasure
+[submodule "android-client/chiaki-up/third-party/gf-complete"]
+	path = android-client/chiaki-up/third-party/gf-complete
+	url = https://git.sr.ht/~thestr4ng3r/gf-complete
+[submodule "android-client/chiaki-up/android/app/src/main/cpp/oboe"]
+	path = android-client/chiaki-up/android/app/src/main/cpp/oboe
+	url = https://github.com/google/oboe
+[submodule "android-client/chiaki-up/switch/borealis"]
+	path = android-client/chiaki-up/switch/borealis
+	url = https://git.sr.ht/~thestr4ng3r/borealis
