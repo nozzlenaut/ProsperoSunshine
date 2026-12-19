@@ -31,6 +31,8 @@
 // VERY similar to SCTP, see RFC 4960
 
 #define TAKION_A_RWND 0x19000
+#define TAKION_SOCKET_RCVBUF (2 * 1024 * 1024)
+#define TAKION_IDLE_TICK_MS 10
 #define TAKION_OUTBOUND_STREAMS 0x64
 #define TAKION_INBOUND_STREAMS 0x64
 
@@ -238,14 +240,26 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_takion_connect(ChiakiTakion *takion, Chiaki
 		goto error_pipe;
 	}
 
-	const int rcvbuf_val = takion->a_rwnd;
-	int r = setsockopt(takion->sock, SOL_SOCKET, SO_RCVBUF, (const void *)&rcvbuf_val, sizeof(rcvbuf_val));
+	// The protocol's advertised reliable receive window is not the kernel
+	// UDP buffer. A separate larger socket queue absorbs Wi-Fi bursts while
+	// preserving the existing Takion handshake and acknowledgements.
+	const int rcvbuf_val = TAKION_SOCKET_RCVBUF;
+	int r = setsockopt(takion->sock, SOL_SOCKET, SO_RCVBUF, (const CHIAKI_SOCKET_BUF_TYPE)&rcvbuf_val, sizeof(rcvbuf_val));
 	if(r < 0)
 	{
-		CHIAKI_LOGE(takion->log, "Takion failed to setsockopt SO_RCVBUF: %s", strerror(errno));
-		ret = CHIAKI_ERR_NETWORK;
-		goto error_sock;
+		const int fallback = takion->a_rwnd;
+		r = setsockopt(takion->sock, SOL_SOCKET, SO_RCVBUF, (const CHIAKI_SOCKET_BUF_TYPE)&fallback, sizeof(fallback));
+		if(r < 0)
+			CHIAKI_LOGW(takion->log, "Takion could not enlarge receive buffer; using OS default");
 	}
+	int actual_rcvbuf = 0;
+#ifdef _WIN32
+	int actual_len = sizeof(actual_rcvbuf);
+#else
+	socklen_t actual_len = sizeof(actual_rcvbuf);
+#endif
+	if(getsockopt(takion->sock, SOL_SOCKET, SO_RCVBUF, (CHIAKI_SOCKET_BUF_TYPE)&actual_rcvbuf, &actual_len) == 0)
+		CHIAKI_LOGI(takion->log, "Takion UDP receive buffer: %d bytes (requested %d)", actual_rcvbuf, rcvbuf_val);
 
 	if(info->ip_dontfrag)
 	{
@@ -784,23 +798,43 @@ static void *takion_thread_func(void *user)
 			takion->postponed_packets_count = 0;
 		}
 
-		size_t received_size = 1500;
-		uint8_t *buf = malloc(received_size); // TODO: no malloc?
-		if(!buf)
-			break;
-		ChiakiErrorCode err = takion_recv(takion, buf, &received_size, UINT64_MAX);
-		if(err != CHIAKI_ERR_SUCCESS)
+		uint8_t buf[2048];
+		size_t received_size = sizeof(buf);
+		// Idle events make the video reorder deadline work even if no audio
+		// or video packet follows a burst. Only enable during encrypted streams.
+		uint64_t timeout = takion->enable_crypt && takion->gkcrypt_remote ? TAKION_IDLE_TICK_MS : UINT64_MAX;
+		ChiakiErrorCode err = takion_recv(takion, buf, &received_size, timeout);
+		if(err == CHIAKI_ERR_TIMEOUT && timeout != UINT64_MAX)
 		{
-			free(buf);
-			break;
-		}
-		uint8_t *resized_buf = realloc(buf, received_size);
-		if(!resized_buf)
-		{
-			free(buf);
+			if(takion->cb)
+			{
+				ChiakiTakionEvent event = { 0 };
+				event.type = CHIAKI_TAKION_EVENT_TYPE_IDLE;
+				takion->cb(&event, takion->cb_user);
+			}
 			continue;
 		}
-		takion_handle_packet(takion, resized_buf, received_size);
+		if(err != CHIAKI_ERR_SUCCESS)
+			break;
+		// Steady-state A/V consumers copy or decode synchronously and cannot
+		// retain this packet (the AV data pointer has always been borrowed).
+		// Avoid a heap allocation and resize for every media datagram.
+		uint8_t type = buf[0] & TAKION_PACKET_BASE_TYPE_MASK;
+		if((type == TAKION_PACKET_TYPE_VIDEO || type == TAKION_PACKET_TYPE_AUDIO) &&
+				(!takion->enable_crypt || takion->gkcrypt_remote))
+		{
+			if(takion_handle_packet_mac(takion, type, buf, received_size) == CHIAKI_ERR_SUCCESS)
+				takion_handle_packet_av(takion, type, buf, received_size);
+		}
+		else
+		{
+			// Reliable control and pre-key AV packets may be queued.
+			uint8_t *owned = malloc(received_size);
+			if(!owned)
+				continue;
+			memcpy(owned, buf, received_size);
+			takion_handle_packet(takion, owned, received_size);
+		}
 	}
 
 	// chiaki_congestion_control_stop(&congestion_control);
@@ -883,7 +917,10 @@ static void takion_postpone_packet(ChiakiTakion *takion, uint8_t *buf, size_t bu
 	{
 		takion->postponed_packets = calloc(TAKION_POSTPONE_PACKETS_SIZE, sizeof(ChiakiTakionPostponedPacket));
 		if(!takion->postponed_packets)
+		{
+			free(buf);
 			return;
+		}
 		takion->postponed_packets_size = TAKION_POSTPONE_PACKETS_SIZE;
 		takion->postponed_packets_count = 0;
 	}
@@ -891,6 +928,7 @@ static void takion_postpone_packet(ChiakiTakion *takion, uint8_t *buf, size_t bu
 	if(takion->postponed_packets_count >= takion->postponed_packets_size)
 	{
 		CHIAKI_LOGE(takion->log, "Should postpone a packet, but there is no space left");
+		free(buf);
 		return;
 	}
 

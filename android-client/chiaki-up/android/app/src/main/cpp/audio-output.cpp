@@ -14,10 +14,12 @@
 #include <algorithm>
 
 #define BUFFER_CHUNK_SIZE 1024
-// 16 KiB = ~85 ms at stereo 48 kHz/I16, rather than ~171 ms.
-#define BUFFER_CHUNKS_COUNT 16
-#define MAX_BACKLOG_US 60000
-#define TARGET_BACKLOG_US 40000
+// A small jitter reservoir prevents continuously alternating audio and
+// silence when packets arrive in bursts. The PCM queue remains bounded.
+#define BUFFER_CHUNKS_COUNT 32
+#define MAX_BACKLOG_US 120000
+#define TARGET_BACKLOG_US 80000
+#define RESUME_BACKLOG_US 45000
 
 using AudioBuffer = CircularBuffer<BUFFER_CHUNKS_COUNT, BUFFER_CHUNK_SIZE>;
 
@@ -46,6 +48,7 @@ struct AudioOutput
 	std::atomic<uint64_t> bytes_per_second{0};
 	std::atomic<bool> reopen_requested{false};
 	uint32_t channels = 0, rate = 0;
+	bool rebuffering = true; // owned by the audio callback while stream is open
 	unsigned int reopen_attempts = 0;
 	uint64_t next_reopen_us = 0;
 
@@ -91,6 +94,7 @@ static bool open_audio(AudioOutput *ao)
 	// The previous decoder worker has joined; close the previous stream first.
 	ao->stream = nullptr;
 	ao->buf.Flush();
+	ao->rebuffering = true;
 	ao->bytes_written.store(0);
 	ao->bytes_read.store(0);
 	ao->bytes_per_second.store((uint64_t)channels * rate * sizeof(int16_t));
@@ -197,6 +201,16 @@ oboe::DataCallbackResult AudioOutputCallback::onAudioReady(oboe::AudioStream *st
 	// trim only when backlog is excessive; never grow latency without bound.
 	uint64_t bps = audio_output->bytes_per_second.load();
 	uint64_t buffered = audio_output->bufferedBytes();
+	if(audio_output->rebuffering)
+	{
+		uint64_t target = std::min<uint64_t>(bps * RESUME_BACKLOG_US / 1000000, BUFFER_CHUNK_SIZE * (BUFFER_CHUNKS_COUNT - 2));
+		if(bps && buffered < std::max<uint64_t>(target, buf_size_requested))
+		{
+			memset(buf, 0, buf_size_requested);
+			return oboe::DataCallbackResult::Continue;
+		}
+		audio_output->rebuffering = false;
+	}
 	if(bps && buffered * 1000000 > bps * MAX_BACKLOG_US)
 	{
 		size_t skip = (size_t)(buffered - bps * TARGET_BACKLOG_US / 1000000);
@@ -221,6 +235,7 @@ oboe::DataCallbackResult AudioOutputCallback::onAudioReady(oboe::AudioStream *st
 	if(buf_size_delivered < buf_size_requested)
 	{
 		audio_output->underruns.fetch_add(1, std::memory_order_relaxed);
+		audio_output->rebuffering = true;
 		memset(buf + buf_size_delivered, 0, buf_size_requested - buf_size_delivered);
 	}
 

@@ -5,6 +5,10 @@
 #include <chiaki/video.h>
 #include <chiaki/videoreceiver.h>
 #include <chiaki/packetstats.h>
+#include <chiaki/session.h>
+#include <chiaki/time.h>
+#include <chiaki/audioreceiver.h>
+#include <string.h>
 #include "test_log.h"
 
 static MunitResult test_bounds(const MunitParameter params[], void *user)
@@ -149,7 +153,154 @@ static MunitResult test_sequence_stats(const MunitParameter params[], void *user
 	return MUNIT_OK;
 }
 
+typedef struct
+{
+	uint8_t bytes[32];
+	size_t size;
+} VideoTrace;
+
+static bool trace_video(uint8_t *buf, size_t size, void *user)
+{
+	VideoTrace *trace = user;
+	munit_assert_size(trace->size + size, <=, sizeof(trace->bytes));
+	memcpy(trace->bytes + trace->size, buf, size);
+	trace->size += size;
+	return true;
+}
+
+static void send_video_unit(ChiakiVideoReceiver *receiver, uint16_t frame, uint16_t index,
+		uint16_t total, uint16_t fec, uint8_t marker)
+{
+	uint8_t data[] = { 0, 0, marker };
+	ChiakiTakionAVPacket packet = {
+		.is_video = true, .frame_index = frame, .unit_index = index,
+		.units_in_frame_total = total, .units_in_frame_fec = fec,
+		.data = data, .data_size = sizeof(data)
+	};
+	chiaki_video_receiver_av_packet(receiver, &packet);
+}
+
+static void init_video_trace(ChiakiSession *session, ChiakiVideoReceiver *receiver, VideoTrace *trace)
+{
+	memset(session, 0, sizeof(*session));
+	session->log = get_test_log();
+	chiaki_session_set_video_sample_cb(session, trace_video, trace);
+	chiaki_video_receiver_init(receiver, session, NULL);
+	// No socket or codec is needed to exercise frame order.
+	receiver->profiles_count = 1;
+	receiver->profile_cur = 0;
+}
+
+static MunitResult test_video_reorder(const MunitParameter params[], void *user)
+{
+	ChiakiSession session;
+	ChiakiVideoReceiver receiver;
+	VideoTrace trace = { 0 };
+	init_video_trace(&session, &receiver, &trace);
+	// The last packet of a frame arrives AFTER the first packet of the next
+	// frame, across rollover. Output must still be AB then C.
+	send_video_unit(&receiver, 65535, 0, 2, 0, 'A');
+	send_video_unit(&receiver, 0, 0, 1, 0, 'C');
+	munit_assert_size(trace.size, ==, 0);
+	send_video_unit(&receiver, 65535, 1, 2, 0, 'B');
+	munit_assert_size(trace.size, ==, 3);
+	munit_assert_memory_equal(3, trace.bytes, "ABC");
+	munit_assert_uint64(receiver.telemetry.frames_dropped, ==, 0);
+	munit_assert_uint64(receiver.telemetry.units_reordered, ==, 1);
+	// FEC arriving after playback should contribute to the packet counts,
+	// not be mistaken for packet loss or submitted twice.
+	send_video_unit(&receiver, 1, 0, 2, 1, 'D');
+	send_video_unit(&receiver, 2, 0, 1, 0, 'E');
+	send_video_unit(&receiver, 1, 1, 2, 1, 'P');
+	send_video_unit(&receiver, 3, 0, 1, 0, 'F');
+	munit_assert_size(trace.size, ==, 6);
+	munit_assert_memory_equal(6, trace.bytes, "ABCDEF");
+	munit_assert_uint64(receiver.telemetry.units_lost, ==, 0);
+	munit_assert_uint64(receiver.telemetry.frames_dropped, ==, 0);
+	chiaki_video_receiver_fini(&receiver);
+	return MUNIT_OK;
+}
+
+static MunitResult test_video_deadline(const MunitParameter params[], void *user)
+{
+	ChiakiSession session;
+	ChiakiVideoReceiver receiver;
+	VideoTrace trace = { 0 };
+	init_video_trace(&session, &receiver, &trace);
+	// Suppress real network requests: the test exercises assembly/decoder
+	// delivery in isolation, and intentionally uses no connected Takion.
+	receiver.recovery_sent = true;
+	receiver.last_recovery_request_ms = chiaki_time_now_monotonic_ms();
+	send_video_unit(&receiver, 10, 0, 2, 0, 'A');
+	send_video_unit(&receiver, 11, 0, 1, 0, 'B');
+	munit_assert_size(trace.size, ==, 0);
+	chiaki_video_receiver_tick(&receiver, receiver.gap_since_ms + CHIAKI_VIDEO_REORDER_MS);
+	munit_assert_size(trace.size, ==, 1);
+	munit_assert_uint8(trace.bytes[0], ==, 'B');
+	munit_assert_uint64(receiver.telemetry.frames_incomplete, ==, 1);
+	munit_assert_false(receiver.waiting_for_keyframe); // PS4 never waits for an IDR
+	// Frame 12 is entirely absent; 13 must not remain frozen.
+	send_video_unit(&receiver, 13, 0, 1, 0, 'D');
+	chiaki_video_receiver_tick(&receiver, receiver.gap_since_ms + CHIAKI_VIDEO_REORDER_MS);
+	munit_assert_size(trace.size, ==, 2);
+	munit_assert_memory_equal(2, trace.bytes, "BD");
+	munit_assert_uint64(receiver.telemetry.frames_missing, ==, 1);
+	munit_assert_uint64(receiver.telemetry.frames_dropped, ==, 2);
+	// A packet arriving beyond the window must not rewind the decoder.
+	send_video_unit(&receiver, 10, 1, 2, 0, 'X');
+	munit_assert_uint64(receiver.telemetry.units_too_late, ==, 1);
+	munit_assert_size(trace.size, ==, 2);
+	chiaki_video_receiver_fini(&receiver);
+	return MUNIT_OK;
+}
+
+static void trace_audio(uint8_t *buf, size_t size, void *user)
+{
+	trace_video(buf, size, user);
+}
+
+static MunitResult test_audio_redundancy(const MunitParameter params[], void *user)
+{
+	ChiakiSession session = { 0 };
+	ChiakiAudioReceiver receiver;
+	VideoTrace trace = { 0 };
+	session.log = get_test_log();
+	session.audio_sink.frame_cb = trace_audio;
+	session.audio_sink.user = &trace;
+	munit_assert_int(chiaki_audio_receiver_init(&receiver, &session, NULL), ==, CHIAKI_ERR_SUCCESS);
+	uint8_t data[] = { 'A', 'B' };
+	ChiakiTakionAVPacket packet = {
+		.codec = 5, .frame_index = 1, .units_in_frame_total = 1,
+		.units_in_frame_fec = 0x101, .data = data, .data_size = 1
+	};
+	chiaki_audio_receiver_av_packet(&receiver, &packet);
+	// Frame 2 was lost. The next packet contains frame 3 followed by frame 2.
+	packet.frame_index = 3;
+	packet.units_in_frame_total = 2;
+	packet.units_in_frame_fec = 0x111;
+	packet.data_size = 2;
+	data[0] = 'C';
+	chiaki_audio_receiver_av_packet(&receiver, &packet);
+	chiaki_audio_receiver_av_packet(&receiver, &packet); // retransmitted copy
+	munit_assert_size(trace.size, ==, 3);
+	munit_assert_memory_equal(3, trace.bytes, "ABC");
+	// The same ordering must hold at the 16-bit wrap boundary.
+	receiver.frame_index_startup = false;
+	receiver.frame_index_prev = 65534;
+	packet.frame_index = 0;
+	data[0] = 'E';
+	data[1] = 'D';
+	chiaki_audio_receiver_av_packet(&receiver, &packet);
+	munit_assert_size(trace.size, ==, 5);
+	munit_assert_memory_equal(5, trace.bytes, "ABCDE");
+	chiaki_audio_receiver_fini(&receiver);
+	return MUNIT_OK;
+}
+
 MunitTest tests_frameprocessor[] = {
+	{ "/audio-redundancy", test_audio_redundancy, NULL, NULL, MUNIT_TEST_OPTION_NONE, NULL },
+	{ "/video-reorder", test_video_reorder, NULL, NULL, MUNIT_TEST_OPTION_NONE, NULL },
+	{ "/video-deadline", test_video_deadline, NULL, NULL, MUNIT_TEST_OPTION_NONE, NULL },
 	{ "/bounds", test_bounds, NULL, NULL, MUNIT_TEST_OPTION_NONE, NULL },
 	{ "/late-and-missing", test_late_and_missing, NULL, NULL, MUNIT_TEST_OPTION_NONE, NULL },
 	{ "/fec-padding", test_fec_padding, NULL, NULL, MUNIT_TEST_OPTION_NONE, NULL },

@@ -71,7 +71,8 @@ typedef enum {
 	CHIAKI_TAKION_EVENT_TYPE_DISCONNECT,
 	CHIAKI_TAKION_EVENT_TYPE_DATA,
 	CHIAKI_TAKION_EVENT_TYPE_DATA_ACK,
-	CHIAKI_TAKION_EVENT_TYPE_AV
+	CHIAKI_TAKION_EVENT_TYPE_AV,
+	CHIAKI_TAKION_EVENT_TYPE_IDLE // receive thread deadline tick
 } ChiakiTakionEventType;
 
 typedef struct chiaki_takion_event_t

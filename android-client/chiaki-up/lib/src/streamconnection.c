@@ -3,6 +3,7 @@
 
 #include "chiaki/common.h"
 #include <chiaki/streamconnection.h>
+#include <chiaki/time.h>
 #include <chiaki/session.h>
 #include <chiaki/launchspec.h>
 #include <chiaki/base64.h>
@@ -376,6 +377,9 @@ static void stream_connection_takion_cb(ChiakiTakionEvent *event, void *user)
 			break;
 		case CHIAKI_TAKION_EVENT_TYPE_AV:
 			stream_connection_takion_av(stream_connection, event->av);
+			break;
+		case CHIAKI_TAKION_EVENT_TYPE_IDLE:
+			chiaki_video_receiver_tick(stream_connection->video_receiver, chiaki_time_now_monotonic_ms());
 			break;
 		default:
 			break;
@@ -940,6 +944,8 @@ static void stream_connection_takion_av(ChiakiStreamConnection *stream_connectio
 	    chiaki_audio_receiver_av_packet(stream_connection->haptics_receiver, packet);
 	else
 		chiaki_audio_receiver_av_packet(stream_connection->audio_receiver, packet);
+	if(!packet->is_video)
+		chiaki_video_receiver_tick(stream_connection->video_receiver, chiaki_time_now_monotonic_ms());
 }
 
 static ChiakiErrorCode stream_connection_send_heartbeat(ChiakiStreamConnection *stream_connection)

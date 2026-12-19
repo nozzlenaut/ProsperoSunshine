@@ -85,24 +85,23 @@ CHIAKI_EXPORT void chiaki_audio_receiver_av_packet(ChiakiAudioReceiver *audio_re
 	if(packet->frame_index > (1 << 15))
 		audio_receiver->frame_index_startup = false;
 
-	for(size_t i = 0; i < source_units_count + fec_units_count; i++)
+	// The packet stores current audio first and redundant older audio last.
+	// Deliver older frames first: otherwise frame_index_prev has already moved
+	// past them and the receiver discards exactly the data intended to recover
+	// missing packets. The existing sequence check suppresses duplicates.
+	for(size_t i = 0; i < fec_units_count; i++)
 	{
-		ChiakiSeqNum16 frame_index;
-		if(i < source_units_count)
-			frame_index = packet->frame_index + i;
-		else
-		{
-			// fec
-			size_t fec_index = i - source_units_count;
-
-			// first packets will contain the same frame multiple times, ignore those
-			if(audio_receiver->frame_index_startup && packet->frame_index + fec_index < fec_units_count + 1)
-				continue;
-
-			frame_index = packet->frame_index - fec_units_count + fec_index;
-		}
-
-		chiaki_audio_receiver_frame(audio_receiver, frame_index, packet->is_haptics, packet->data + unit_size * i, unit_size);
+		if(audio_receiver->frame_index_startup && packet->frame_index + i < fec_units_count + 1)
+			continue;
+		ChiakiSeqNum16 frame_index = (ChiakiSeqNum16)(packet->frame_index - fec_units_count + i);
+		chiaki_audio_receiver_frame(audio_receiver, frame_index, packet->is_haptics,
+				packet->data + unit_size * (source_units_count + i), unit_size);
+	}
+	for(size_t i = 0; i < source_units_count; i++)
+	{
+		ChiakiSeqNum16 frame_index = (ChiakiSeqNum16)(packet->frame_index + i);
+		chiaki_audio_receiver_frame(audio_receiver, frame_index, packet->is_haptics,
+				packet->data + unit_size * i, unit_size);
 	}
 
 	if(audio_receiver->packet_stats)

@@ -103,7 +103,7 @@ jobs:
         shell: bash
         run: |
           mkdir -p android-artifacts
-          cp android-client/chiaki-up/android/app/build/outputs/apk/debug/app-debug.apk android-artifacts/Prospero-Remote-0.1.1-dev-arm64.apk
+          cp android-client/chiaki-up/android/app/build/outputs/apk/debug/app-debug.apk android-artifacts/Prospero-Remote-0.1.2-dev-arm64.apk
           "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --verbose android-artifacts/*.apk
           "$ANDROID_HOME/build-tools/35.0.0/zipalign" -c -P 16 -v 4 android-artifacts/*.apk
           unzip -l android-artifacts/*.apk | grep 'lib/arm64-v8a/libchiaki-jni.so'

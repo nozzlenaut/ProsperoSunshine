@@ -14,6 +14,8 @@ extern "C" {
 #endif
 
 #define CHIAKI_VIDEO_PROFILES_MAX 8
+#define CHIAKI_VIDEO_WINDOW_SLOTS 3
+#define CHIAKI_VIDEO_REORDER_MS 12
 
 typedef struct chiaki_video_telemetry_t
 {
@@ -23,11 +25,22 @@ typedef struct chiaki_video_telemetry_t
 	uint64_t units_received;
 	uint64_t units_lost;
 	uint64_t payload_bytes; // accepted video units including parity
+	uint64_t frames_missing, frames_incomplete, frames_recovery_skipped, frames_decoder_rejected;
+	uint64_t units_reordered, units_too_late, units_rejected;
 	unsigned int width;
 	unsigned int height;
 } ChiakiVideoTelemetry;
 
 typedef void (*ChiakiVideoTelemetryCallback)(const ChiakiVideoTelemetry *metrics, void *user);
+
+typedef struct chiaki_video_frame_slot_t
+{
+	ChiakiFrameProcessor processor;
+	ChiakiSeqNum16 index;
+	uint8_t profile;
+	bool active;
+	bool committed;
+} ChiakiVideoFrameSlot;
 
 typedef struct chiaki_video_receiver_t
 {
@@ -37,10 +50,13 @@ typedef struct chiaki_video_receiver_t
 	size_t profiles_count;
 	int profile_cur; // < 1 if no profile selected yet, else index in profiles
 
-	int32_t frame_index_cur; // frame that is currently being filled
-	int32_t frame_index_prev; // last frame that has been at least partially decoded
-	int32_t frame_index_prev_complete; // last frame that has been completely decoded
-	ChiakiFrameProcessor frame_processor;
+	// Slots are independent so a later frame cannot overwrite a pending frame.
+	ChiakiVideoFrameSlot slots[CHIAKI_VIDEO_WINDOW_SLOTS];
+	int32_t next_index; // next frame to commit to the decoder, -1 until first packet
+	ChiakiSeqNum16 newest_index;
+	bool gap_waiting;
+	uint64_t gap_since_ms;
+	bool recovery_sent;
 	ChiakiPacketStats *packet_stats;
 	ChiakiVideoTelemetry telemetry;
 	bool waiting_for_keyframe;
@@ -64,6 +80,8 @@ CHIAKI_EXPORT void chiaki_video_receiver_stream_info(ChiakiVideoReceiver *video_
 // recognizable non-random-access data, and 1 for a standalone random-access NAL.
 CHIAKI_EXPORT int chiaki_video_random_access(const uint8_t *data, size_t size, ChiakiCodec codec);
 
+// Called on the same network receive thread, including during UDP idle periods.
+CHIAKI_EXPORT void chiaki_video_receiver_tick(ChiakiVideoReceiver *receiver, uint64_t now_ms);
 CHIAKI_EXPORT void chiaki_video_receiver_av_packet(ChiakiVideoReceiver *video_receiver, ChiakiTakionAVPacket *packet);
 
 static inline ChiakiVideoReceiver *chiaki_video_receiver_new(struct chiaki_session_t *session, ChiakiPacketStats *packet_stats)

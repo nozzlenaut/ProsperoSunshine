@@ -160,6 +160,7 @@ typedef struct android_chiaki_session_t
 	AndroidChiakiAudioDecoder audio_decoder;
 	void *audio_output;
 	atomic_uint_fast64_t seen, dropped, recovered, units_received, units_lost, width, height, measured_rtt_us, payload_bytes;
+	atomic_uint_fast64_t frames_missing, frames_incomplete, frames_recovery_skipped, frames_decoder_rejected, units_reordered, units_too_late, units_rejected;
 } AndroidChiakiSession;
 
 static void android_chiaki_video_telemetry(const ChiakiVideoTelemetry *stats, void *user)
@@ -173,6 +174,13 @@ static void android_chiaki_video_telemetry(const ChiakiVideoTelemetry *stats, vo
 	atomic_store(&session->width, stats->width);
 	atomic_store(&session->height, stats->height);
 	atomic_store(&session->payload_bytes, stats->payload_bytes);
+	atomic_store(&session->frames_missing, stats->frames_missing);
+	atomic_store(&session->frames_incomplete, stats->frames_incomplete);
+	atomic_store(&session->frames_recovery_skipped, stats->frames_recovery_skipped);
+	atomic_store(&session->frames_decoder_rejected, stats->frames_decoder_rejected);
+	atomic_store(&session->units_reordered, stats->units_reordered);
+	atomic_store(&session->units_too_late, stats->units_too_late);
+	atomic_store(&session->units_rejected, stats->units_rejected);
 }
 
 static void android_chiaki_event_cb(ChiakiEvent *event, void *user)
@@ -305,6 +313,13 @@ JNIEXPORT void JNICALL JNI_FCN(sessionCreate)(JNIEnv *env, jobject obj, jobject 
 	atomic_init(&session->height, 0);
 	atomic_init(&session->measured_rtt_us, 0);
 	atomic_init(&session->payload_bytes, 0);
+	atomic_init(&session->frames_missing, 0);
+	atomic_init(&session->frames_incomplete, 0);
+	atomic_init(&session->frames_recovery_skipped, 0);
+	atomic_init(&session->frames_decoder_rejected, 0);
+	atomic_init(&session->units_reordered, 0);
+	atomic_init(&session->units_too_late, 0);
+	atomic_init(&session->units_rejected, 0);
 	err = android_chiaki_video_decoder_init(&session->video_decoder, log, connect_info.video_profile.width, connect_info.video_profile.height,
 			connect_info.ps5 ? connect_info.video_profile.codec : CHIAKI_CODEC_H264);
 	if(err != CHIAKI_ERR_SUCCESS)
@@ -461,7 +476,14 @@ JNIEXPORT jlongArray JNICALL JNI_FCN(sessionStats)(JNIEnv *env, jobject obj, jlo
 		(jlong)atomic_load(&video->input_drops), (jlong)atomic_load(&video->input_wait_us),
 		(jlong)atomic_load(&video->input_attempts), (jlong)atomic_load(&video->low_latency_active),
 		(jlong)audio.underruns, (jlong)audio.overruns, (jlong)audio.trimmed_bytes,
-		(jlong)audio.buffered_us, (jlong)audio.route_errors, (jlong)atomic_load(&session->payload_bytes)
+		(jlong)audio.buffered_us, (jlong)audio.route_errors, (jlong)atomic_load(&session->payload_bytes),
+		(jlong)atomic_load(&session->frames_missing),
+		(jlong)atomic_load(&session->frames_incomplete),
+		(jlong)atomic_load(&session->frames_recovery_skipped),
+		(jlong)atomic_load(&session->frames_decoder_rejected),
+		(jlong)atomic_load(&session->units_reordered),
+		(jlong)atomic_load(&session->units_too_late),
+		(jlong)atomic_load(&session->units_rejected)
 	};
 	jsize count = sizeof(values) / sizeof(values[0]);
 	jlongArray result = E->NewLongArray(env, count);

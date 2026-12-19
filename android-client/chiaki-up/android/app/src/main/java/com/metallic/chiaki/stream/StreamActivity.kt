@@ -167,7 +167,7 @@ class StreamActivity : AppCompatActivity(), View.OnSystemUiVisibilityChangeListe
 	{
 		// JNI returns cumulative counters in a fixed order. Output FPS denotes
 		// buffers released for rendering, not a measured physical display refresh.
-		if(values.size < 20) return
+		if(values.size < 27) return
 		val now = SystemClock.elapsedRealtime()
 		val old = previousStats
 		val elapsed = ((now - previousStatsMs) / 1000.0).coerceAtLeast(0.001)
@@ -192,8 +192,11 @@ class StreamActivity : AppCompatActivity(), View.OnSystemUiVisibilityChangeListe
 			appendLine("Requested ${profile.maxFPS} FPS / ${n(profile.bitrate/1000.0)} Mbps")
 			appendLine("Video payload: ${n(diff(19)*8.0/elapsed/1000000.0)} Mbps")
 			appendLine("Incoming / output: $incoming / $output FPS")
-			appendLine("Packet loss (seen frames): $loss")
+			appendLine("Missing units (seen frames): $loss")
 			appendLine("Dropped / FEC recovered: ${diff(1)} / ${diff(2)}")
+			appendLine("Drop: absent ${diff(20)} | incomplete ${diff(21)}")
+			appendLine("Drop: recovery ${diff(22)} | decoder ${diff(23)}")
+			appendLine("Units: reordered ${diff(24)} | late ${diff(25)} | rejected ${diff(26)}")
 			appendLine("Decoder delay: $decoder | input wait: $wait")
 			appendLine("Decoder input drops: ${diff(10)}")
 			appendLine("Startup RTT: $rtt")
