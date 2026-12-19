@@ -59,6 +59,15 @@
         android:layout_height="match_parent"
         android:fitsSystemWindows="true">
 
+        <com.google.android.material.button.MaterialButton
+            android:id="@+id/sessionMenuButton"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_margin="8dp"
+            android:text="@string/stream_session_menu"
+            app:layout_constraintTop_toTopOf="parent"
+            app:layout_constraintStart_toStartOf="parent"/>
+
         <com.google.android.material.switchmaterial.SwitchMaterial
             android:id="@+id/streamStatsSwitch"
             android:layout_width="wrap_content"
@@ -95,8 +104,8 @@
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
                 app:layout_constraintStart_toStartOf="parent"
-                app:layout_constraintBottom_toBottomOf="parent"
-                android:text="On-Screen Controls"
+                app:layout_constraintBottom_toTopOf="@id/touchpadOnlySwitch"
+                android:text="@string/stream_touch_controls"
                 app:switchPadding="8dp"
                 android:layout_marginLeft="8dp"
                 android:textColor="@color/stream_text"/>
@@ -105,8 +114,8 @@
                 android:id="@+id/touchpadOnlySwitch"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
-                android:layout_marginStart="200dp"
-                android:text="Touchpad only"
+                android:layout_marginStart="8dp"
+                android:text="@string/stream_touchpad_only"
                 android:textColor="@color/stream_text"
                 app:layout_constraintBottom_toBottomOf="parent"
                 app:layout_constraintStart_toStartOf="parent"
@@ -126,6 +135,7 @@
                 <com.google.android.material.button.MaterialButton
                     style="@style/Widget.MaterialComponents.Button.OutlinedButton"
                     android:id="@+id/display_mode_normal_button"
+                    android:contentDescription="@string/stream_display_normal"
                     android:layout_width="60dp"
                     android:layout_height="wrap_content"
                     app:icon="@drawable/ic_display_normal"
@@ -134,6 +144,7 @@
                 <com.google.android.material.button.MaterialButton
                     style="@style/Widget.MaterialComponents.Button.OutlinedButton"
                     android:id="@+id/display_mode_zoom_button"
+                    android:contentDescription="@string/stream_display_zoom"
                     android:layout_width="60dp"
                     android:layout_height="wrap_content"
                     app:icon="@drawable/ic_display_zoom"
@@ -142,6 +153,7 @@
                 <com.google.android.material.button.MaterialButton
                     style="@style/Widget.MaterialComponents.Button.OutlinedButton"
                     android:id="@+id/display_mode_stretch_button"
+                    android:contentDescription="@string/stream_display_stretch"
                     android:layout_width="60dp"
                     android:layout_height="wrap_content"
                     app:icon="@drawable/ic_display_stretch"

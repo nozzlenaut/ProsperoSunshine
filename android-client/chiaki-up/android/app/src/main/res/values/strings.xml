@@ -136,4 +136,21 @@
     <string name="stream_recenter_motion">Recenter motion</string>
     <string name="stream_motion_ready">Motion orientation centered</string>
     <string name="stream_motion_unavailable">Orientation sensor not ready</string>
+    <string name="auto_hide_touch_controls">Hide touch buttons with gamepad</string>
+    <string name="auto_hide_touch_controls_summary">Keep the screen clear when a physical controller is connected. Touch controls can still be enabled in the session menu.</string>
+    <string name="stream_session_menu">Session menu</string>
+    <string name="stream_paused">Session paused</string>
+    <string name="stream_pause">Pause stream</string>
+    <string name="stream_resume">Resume stream</string>
+    <string name="stream_hide_touch">Hide touch controls</string>
+    <string name="stream_show_touch">Show touch controls</string>
+    <string name="stream_hide_touchpad">Hide touchpad</string>
+    <string name="stream_show_touchpad">Show touchpad only</string>
+    <string name="stream_touch_controls">Touch controls</string>
+    <string name="stream_touchpad_only">Touchpad only</string>
+    <string name="stream_display_normal">Fit video</string>
+    <string name="stream_display_zoom">Zoom video</string>
+    <string name="stream_display_stretch">Stretch video</string>
+    <string name="action_connect_last">Connect last console</string>
+    <string name="console_options">Console options</string>
 </resources>

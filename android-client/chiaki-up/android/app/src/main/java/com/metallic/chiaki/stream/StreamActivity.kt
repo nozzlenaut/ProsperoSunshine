@@ -70,24 +70,28 @@ class StreamActivity : AppCompatActivity(), View.OnSystemUiVisibilityChangeListe
 		supportFragmentManager.fragments.forEach { bindTouchControls(it) }
 		window.decorView.setOnSystemUiVisibilityChangeListener(this)
 
+		viewModel.input.controllerPresenceChanged = viewModel::updateControllerPresence
+		viewModel.input.refreshControllerPresence()
+		binding.sessionMenuButton.setOnClickListener { showSessionMenu() }
+		var syncingControls = false
 		viewModel.onScreenControlsEnabled.observe(this, Observer {
-			if(binding.onScreenControlsSwitch.isChecked != it)
-				binding.onScreenControlsSwitch.isChecked = it
-			if(binding.onScreenControlsSwitch.isChecked)
-				binding.touchpadOnlySwitch.isChecked = false
+			syncingControls = true
+			binding.onScreenControlsSwitch.isChecked = it
+			syncingControls = false
 		})
 		binding.onScreenControlsSwitch.setOnCheckedChangeListener { _, isChecked ->
+			if(syncingControls) return@setOnCheckedChangeListener
 			viewModel.setOnScreenControlsEnabled(isChecked)
 			showOverlay()
 		}
 
 		viewModel.touchpadOnlyEnabled.observe(this, Observer {
-			if(binding.touchpadOnlySwitch.isChecked != it)
-				binding.touchpadOnlySwitch.isChecked = it
-			if(binding.touchpadOnlySwitch.isChecked)
-				binding.onScreenControlsSwitch.isChecked = false
+			syncingControls = true
+			binding.touchpadOnlySwitch.isChecked = it
+			syncingControls = false
 		})
 		binding.touchpadOnlySwitch.setOnCheckedChangeListener { _, isChecked ->
+			if(syncingControls) return@setOnCheckedChangeListener
 			viewModel.setTouchpadOnlyEnabled(isChecked)
 			showOverlay()
 		}
@@ -284,7 +288,7 @@ class StreamActivity : AppCompatActivity(), View.OnSystemUiVisibilityChangeListe
 		resumed = true
 		if(viewModel.preferences.statsOverlayEnabled) statsHandler.post(statsTick)
 		hideSystemUI()
-		viewModel.session.resume()
+		if(!viewModel.userPaused) viewModel.session.resume()
 	}
 
 	override fun onPause()
@@ -304,6 +308,7 @@ class StreamActivity : AppCompatActivity(), View.OnSystemUiVisibilityChangeListe
 		stopRumble()
 		if(::viewModel.isInitialized)
 		{
+			viewModel.input.controllerPresenceChanged = null
 			viewModel.input.activeControllerChangedCallback = null
 			viewModel.session.detachFromSurfaceView(binding.surfaceView)
 		}
@@ -311,13 +316,58 @@ class StreamActivity : AppCompatActivity(), View.OnSystemUiVisibilityChangeListe
 		super.onDestroy()
 	}
 
+	// Android Back / Menu opens a controller-navigable dialog without stealing PS buttons.
+	override fun onBackPressed()
+	{
+		if(::viewModel.isInitialized && dialog == null) showSessionMenu()
+		else super.onBackPressed()
+	}
+
+	private fun showSessionMenu()
+	{
+		if(dialog != null) return
+		viewModel.input.clearPhysicalState()
+		val paused = viewModel.userPaused
+		val controls = viewModel.onScreenControlsEnabled.value == true
+		val touchpad = viewModel.touchpadOnlyEnabled.value == true
+		val items = arrayOf(
+			getString(if(paused) R.string.stream_resume else R.string.stream_pause),
+			getString(R.string.action_reconnect),
+			getString(if(controls) R.string.stream_hide_touch else R.string.stream_show_touch),
+			getString(if(touchpad) R.string.stream_hide_touchpad else R.string.stream_show_touchpad),
+			getString(R.string.action_quit_session))
+		val menu = MaterialAlertDialogBuilder(this)
+			.setTitle(if(paused) R.string.stream_paused else R.string.stream_session_menu)
+			.setItems(items) { _, which ->
+				when(which)
+				{
+					0 -> {
+						viewModel.userPaused = !paused
+						if(paused) viewModel.session.resume() else viewModel.session.pause()
+					}
+					1 -> reconnect()
+					2 -> viewModel.setOnScreenControlsEnabled(!controls)
+					3 -> viewModel.setTouchpadOnlyEnabled(!touchpad)
+					4 -> finish()
+				}
+			}.setNegativeButton(android.R.string.cancel, null)
+			.create()
+		dialog = menu
+		menu.setOnDismissListener {
+			if(dialog === menu) dialog = null
+			if(!isFinishing) hideSystemUI()
+		}
+		menu.show()
+	}
+
 	private fun reconnect()
 	{
+		viewModel.userPaused = false
 		viewModel.session.shutdown()
 		viewModel.session.resume()
 	}
 
-	private val hideSystemUIRunnable = Runnable { hideSystemUI() }
+	private val hideSystemUIRunnable = Runnable { hideSystemUI(); hideOverlay() }
 
 	override fun onSystemUiVisibilityChange(visibility: Int)
 	{
@@ -507,7 +557,15 @@ class StreamActivity : AppCompatActivity(), View.OnSystemUiVisibilityChangeListe
 
 	private fun adjustStreamViewAspect() = adjustSurfaceViewAspect()
 
-	override fun dispatchKeyEvent(event: KeyEvent) = (::viewModel.isInitialized && dialog == null && viewModel.input.dispatchKeyEvent(event)) || super.dispatchKeyEvent(event)
+	override fun dispatchKeyEvent(event: KeyEvent): Boolean
+	{
+		if(::viewModel.isInitialized && dialog == null && event.keyCode == KeyEvent.KEYCODE_MENU)
+		{
+			if(event.action == KeyEvent.ACTION_UP) showSessionMenu()
+			return true
+		}
+		return (::viewModel.isInitialized && dialog == null && viewModel.input.dispatchKeyEvent(event)) || super.dispatchKeyEvent(event)
+	}
 	override fun onGenericMotionEvent(event: MotionEvent) = (::viewModel.isInitialized && dialog == null && viewModel.input.onGenericMotionEvent(event)) || super.onGenericMotionEvent(event)
 }
 

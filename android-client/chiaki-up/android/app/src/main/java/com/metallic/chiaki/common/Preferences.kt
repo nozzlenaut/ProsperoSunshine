@@ -68,6 +68,15 @@ class Preferences(context: Context)
 		get() = sharedPreferences.getBoolean(onScreenControlsEnabledKey, true)
 		set(value) { sharedPreferences.edit().putBoolean(onScreenControlsEnabledKey, value).apply() }
 
+	val autoHideTouchControlsKey get() = "auto_hide_touch_controls"
+	var autoHideTouchControls
+		get() = sharedPreferences.getBoolean(autoHideTouchControlsKey, true)
+		set(value) { sharedPreferences.edit().putBoolean(autoHideTouchControlsKey, value).apply() }
+
+	var lastConsoleMac: String?
+		get() = sharedPreferences.getString("last_console_mac", null)
+		set(value) { sharedPreferences.edit().putString("last_console_mac", value).apply() }
+
 	val touchpadOnlyEnabledKey get() = resources.getString(R.string.preferences_touchpad_only_enabled_key)
 	var touchpadOnlyEnabled
 		get() = sharedPreferences.getBoolean(touchpadOnlyEnabledKey, false)

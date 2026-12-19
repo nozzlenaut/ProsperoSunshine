@@ -12,6 +12,7 @@
     android:layout_marginRight="8dp"
     android:layout_marginBottom="0dp"
     android:elevation="8dp"
+    android:focusable="true"
     android:foreground="?android:attr/selectableItemBackground">
 
     <FrameLayout
@@ -39,6 +40,8 @@
 
         <androidx.appcompat.widget.AppCompatImageButton
             android:id="@+id/menuButton"
+            android:focusable="true"
+            android:contentDescription="@string/console_options"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
             android:src="@drawable/ic_overflow"

@@ -104,6 +104,7 @@ class MainActivity : AppCompatActivity()
 			if(top)
 				binding.hostsRecyclerView.scrollToPosition(0)
 			updateEmptyInfo()
+			invalidateOptionsMenu()
 		})
 
 		viewModel.discoveryActive.observe(this, Observer { active ->
@@ -163,6 +164,17 @@ class MainActivity : AppCompatActivity()
 		return true
 	}
 
+	private fun lastConsole(): DisplayHost? =
+		Preferences(this).lastConsoleMac?.let { mac ->
+			viewModel.displayHosts.value?.firstOrNull { it.registeredHost?.serverMac?.toString() == mac }
+		}
+
+	override fun onPrepareOptionsMenu(menu: Menu): Boolean
+	{
+		menu.findItem(R.id.action_connect_last).isVisible = lastConsole() != null
+		return super.onPrepareOptionsMenu(menu)
+	}
+
 	private fun updateDiscoveryMenuItem(item: MenuItem, active: Boolean)
 	{
 		item.isChecked = active
@@ -171,6 +183,8 @@ class MainActivity : AppCompatActivity()
 
 	override fun onOptionsItemSelected(item: MenuItem): Boolean = when(item.itemId)
 	{
+		R.id.action_connect_last -> { lastConsole()?.let(::hostTriggered); true }
+
 		R.id.action_discover ->
 		{
 			viewModel.discoveryManager.active = !(viewModel.discoveryActive.value ?: false)
@@ -210,6 +224,7 @@ class MainActivity : AppCompatActivity()
 		if(registeredHost != null)
 		{
 			fun connect() {
+				Preferences(this).lastConsoleMac = registeredHost.serverMac.toString()
 				val connectInfo = ConnectInfo(host.isPS5, host.host, registeredHost.rpRegistKey, registeredHost.rpKey, Preferences(this).videoProfileFor(registeredHost))
 				Intent(this, StreamActivity::class.java).let {
 					it.putExtra(StreamActivity.EXTRA_CONNECT_INFO, connectInfo)

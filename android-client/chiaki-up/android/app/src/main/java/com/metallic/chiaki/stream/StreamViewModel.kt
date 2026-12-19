@@ -19,6 +19,10 @@ class StreamViewModel(val application: Application, val connectInfo: ConnectInfo
 	val input = StreamInput(application, preferences)
 	val session = StreamSession(connectInfo, logManager, preferences.logVerbose, input)
 
+	var userPaused = false
+	private var controllerPresent = false
+	private var controlsOverride = false
+
 	private var _onScreenControlsEnabled = MutableLiveData<Boolean>(preferences.onScreenControlsEnabled)
 	val onScreenControlsEnabled: LiveData<Boolean> get() = _onScreenControlsEnabled
 
@@ -31,15 +35,33 @@ class StreamViewModel(val application: Application, val connectInfo: ConnectInfo
 		session.close()
 	}
 
+	fun updateControllerPresence(present: Boolean)
+	{
+		controllerPresent = present
+		updateTouchControls()
+	}
+
+	private fun updateTouchControls()
+	{
+		val full = preferences.onScreenControlsEnabled &&
+			!(preferences.autoHideTouchControls && controllerPresent && !controlsOverride)
+		_onScreenControlsEnabled.value = full
+		_touchpadOnlyEnabled.value = !full && preferences.touchpadOnlyEnabled
+	}
+
 	fun setOnScreenControlsEnabled(enabled: Boolean)
 	{
+		controlsOverride = true
 		preferences.onScreenControlsEnabled = enabled
-		_onScreenControlsEnabled.value = enabled
+		if(enabled) preferences.touchpadOnlyEnabled = false
+		updateTouchControls()
 	}
 
 	fun setTouchpadOnlyEnabled(enabled: Boolean)
 	{
+		controlsOverride = true
 		preferences.touchpadOnlyEnabled = enabled
-		_touchpadOnlyEnabled.value = enabled
+		if(enabled) preferences.onScreenControlsEnabled = false
+		updateTouchControls()
 	}
 }

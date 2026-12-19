@@ -155,8 +155,20 @@ class StreamInput(val context: Context, val preferences: Preferences)
 		override fun onAccuracyChanged(sensor: Sensor, accuracy: Int) {}
 	}
 
+	// Presence is independent of the last controller that sent a button event.
+	var controllerPresenceChanged: ((Boolean) -> Unit)? = null
+	fun refreshControllerPresence()
+	{
+		val present = inputManager.inputDeviceIds.any { id ->
+			val device = inputManager.getInputDevice(id) ?: return@any false
+			!device.isVirtual && (device.supportsSource(InputDevice.SOURCE_GAMEPAD) ||
+				device.supportsSource(InputDevice.SOURCE_JOYSTICK))
+		}
+		controllerPresenceChanged?.invoke(present)
+	}
+
 	private val deviceListener = object: InputManager.InputDeviceListener {
-		override fun onInputDeviceAdded(deviceId: Int) {}
+		override fun onInputDeviceAdded(deviceId: Int) = refreshControllerPresence()
 		override fun onInputDeviceChanged(deviceId: Int) = onInputDeviceRemoved(deviceId)
 		override fun onInputDeviceRemoved(deviceId: Int)
 		{
@@ -164,6 +176,7 @@ class StreamInput(val context: Context, val preferences: Preferences)
 			if(activeControllerId == deviceId)
 				selectController(null)
 			controllerStateUpdated()
+			refreshControllerPresence()
 		}
 	}
 
@@ -175,6 +188,7 @@ class StreamInput(val context: Context, val preferences: Preferences)
 			{
 				observing = true
 				inputManager.registerInputDeviceListener(deviceListener, main)
+				refreshControllerPresence()
 			}
 			if(preferences.motionEnabled && !sensorsRunning)
 			{
