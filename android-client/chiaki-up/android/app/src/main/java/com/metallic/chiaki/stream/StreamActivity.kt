@@ -95,7 +95,6 @@ class StreamActivity : AppCompatActivity(), View.OnSystemUiVisibilityChangeListe
 			showOverlay()
 		}
 
-		//viewModel.session.attachToTextureView(textureView)
 		viewModel.session.attachToSurfaceView(binding.surfaceView)
 		viewModel.session.state.observe(this, Observer { this.stateChanged(it) })
 		adjustStreamViewAspect()
@@ -147,8 +146,9 @@ class StreamActivity : AppCompatActivity(), View.OnSystemUiVisibilityChangeListe
 
 	override fun onDestroy()
 	{
-		super.onDestroy()
+		viewModel.session.detachFromSurfaceView(binding.surfaceView)
 		controlsDisposable.dispose()
+		super.onDestroy()
 	}
 
 	private fun reconnect()

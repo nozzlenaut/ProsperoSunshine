@@ -90,7 +90,7 @@ private class ChiakiNative
 		@JvmStatic external fun sessionStart(ptr: Long): Int
 		@JvmStatic external fun sessionStop(ptr: Long): Int
 		@JvmStatic external fun sessionJoin(ptr: Long): Int
-		@JvmStatic external fun sessionSetSurface(ptr: Long, surface: Surface?)
+		@JvmStatic external fun sessionSetSurface(ptr: Long, surface: Surface?): Boolean
 		@JvmStatic external fun sessionSetControllerState(ptr: Long, controllerState: ControllerState)
 		@JvmStatic external fun sessionSetLoginPin(ptr: Long, pin: String)
 		@JvmStatic external fun discoveryServiceCreate(result: CreateResult, options: DiscoveryServiceOptions, javaService: DiscoveryService)
@@ -328,7 +328,8 @@ class Session(connectInfo: ConnectInfo, logFile: String?, logVerbose: Boolean)
 	}
 
 	private var nativePtr: Long
-	var eventCallback: ((event: Event) -> Unit)? = null
+	private var started = false
+	@Volatile var eventCallback: ((event: Event) -> Unit)? = null
 
 	init
 	{
@@ -340,14 +341,33 @@ class Session(connectInfo: ConnectInfo, logFile: String?, logVerbose: Boolean)
 		nativePtr = result.ptr
 	}
 
-	fun start() = ErrorCode(ChiakiNative.sessionStart(nativePtr))
-	fun stop() = ErrorCode(ChiakiNative.sessionStop(nativePtr))
+	fun start(): ErrorCode
+	{
+		check(nativePtr != 0L && !started)
+		val result = ErrorCode(ChiakiNative.sessionStart(nativePtr))
+		started = result.isSuccess
+		return result
+	}
+
+	fun stop() = if(started) ErrorCode(ChiakiNative.sessionStop(nativePtr)) else ErrorCode(0)
 
 	fun dispose()
 	{
 		if(nativePtr == 0L)
 			return
-		ChiakiNative.sessionJoin(nativePtr)
+		eventCallback = null
+		if(started)
+		{
+			stop()
+			// Never free native memory while a session thread might still use it.
+			val result = ErrorCode(ChiakiNative.sessionJoin(nativePtr))
+			if(!result.isSuccess)
+			{
+				Log.e("Chiaki", "Session join failed: $result")
+				return
+			}
+			started = false
+		}
 		ChiakiNative.sessionFree(nativePtr)
 		nativePtr = 0L
 	}
@@ -377,10 +397,7 @@ class Session(connectInfo: ConnectInfo, logFile: String?, logVerbose: Boolean)
 		event(RumbleEvent(left.toUByte(), right.toUByte()))
 	}
 
-	fun setSurface(surface: Surface?)
-	{
-		ChiakiNative.sessionSetSurface(nativePtr, surface)
-	}
+	fun setSurface(surface: Surface?) = ChiakiNative.sessionSetSurface(nativePtr, surface)
 
 	fun setControllerState(controllerState: ControllerState)
 	{
