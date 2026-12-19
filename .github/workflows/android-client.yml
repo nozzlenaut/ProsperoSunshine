@@ -1,0 +1,39 @@
+name: Prospero Remote Android (manual only)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  android-debug:
+    if: github.ref_name == 'chiaki-up-android'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          submodules: false
+      - name: Install native build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends git make perl python3 python3-protobuf protobuf-compiler
+          echo "JAVA_HOME=$JAVA_HOME_17_X64" >> "$GITHUB_ENV"
+          echo "$JAVA_HOME_17_X64/bin" >> "$GITHUB_PATH"
+      - name: Install pinned Android SDK components
+        run: sdkmanager "platforms;android-35" "build-tools;35.0.0" "ndk;29.0.14206865" "cmake;3.22.1"
+      - name: Initialize pinned native dependencies
+        run: bash android-client/scripts/bootstrap-submodules.sh
+      - name: Build Android test APK
+        working-directory: android-client/chiaki-up/android
+        run: ./gradlew --no-daemon :app:assembleDebug
+      - name: Record APK hash
+        working-directory: android-client/chiaki-up/android/app/build/outputs/apk/debug
+        run: sha256sum ./*.apk > SHA256SUMS
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: prospero-remote-android-debug
+          path: android-client/chiaki-up/android/app/build/outputs/apk/debug/
+          if-no-files-found: error

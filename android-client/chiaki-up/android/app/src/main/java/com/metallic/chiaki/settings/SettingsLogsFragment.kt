@@ -79,7 +79,7 @@ class SettingsLogsFragment: AppCompatDialogFragment(), TitleFragment
 	{
 		val activity = activity ?: return
 		if(!file.file.isFile) return
-		val uri = FileProvider.getUriForFile(activity, fileProviderAuthority, file.file)
+		val uri = FileProvider.getUriForFile(activity, fileProviderAuthority(activity), file.file)
 		Intent(Intent.ACTION_SEND).also {
 			it.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
 			it.type = "text/plain"

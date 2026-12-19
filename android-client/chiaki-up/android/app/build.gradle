@@ -22,11 +22,11 @@ android {
     compileSdkVersion 35
     buildToolsVersion "35.0.0"
     defaultConfig {
-        applicationId "com.gameblabla.chiaki"
+        applicationId "com.nozzlenaut.prosperoremote"
         minSdkVersion 30
         targetSdkVersion 35
-        versionCode 17
-        versionName chiakiVersion
+        versionCode 1
+        versionName "0.1.0-dev"
         externalNativeBuild {
             cmake {
                 arguments "-DCHIAKI_ENABLE_TESTS=OFF",
@@ -34,6 +34,8 @@ android {
                         "-DCHIAKI_ENABLE_GUI=OFF",
                         "-DCHIAKI_ENABLE_SETSU=OFF",
                         "-DCHIAKI_ENABLE_ANDROID=ON",
+                        "-DCHIAKI_USE_SYSTEM_JERASURE=OFF",
+                        "-DCHIAKI_USE_SYSTEM_NANOPB=OFF",
                         "-DCHIAKI_ENABLE_FFMPEG_DECODER=OFF",
                         "-DCHIAKI_ENABLE_PI_DECODER=OFF",
                         "-DCHIAKI_LIB_ENABLE_OPUS=OFF",
@@ -51,6 +53,9 @@ android {
     }
     kotlinOptions {
         jvmTarget = "17"
+        // Keep existing Room/Moshi annotation processors on the original language level.
+        languageVersion = "1.9"
+        apiVersion = "1.9"
     }
     externalNativeBuild {
         cmake {
@@ -81,14 +86,16 @@ android {
     Properties properties = new Properties()
     def propertiesFile = file("../local.properties")
     if (propertiesFile.exists()) {
-        properties.load(propertiesFile.newDataInputStream())
+        propertiesFile.withInputStream { properties.load(it) }
     }
 
 
-	if(properties.containsKey("chiakiKeystore")) {
-        println("Enabling Local Signing")
+    def signingKeys = ["chiakiKeystore", "chiakiKeystorePW", "chiakiKeyAlias", "chiakiKeyPW"]
+    if(signingKeys.any { properties.containsKey(it) }) {
+        if(!signingKeys.every { properties.getProperty(it)?.trim() })
+            throw new GradleException("Release signing requires all four local.properties signing values.")
+        println("Enabling local release signing")
         buildTypes.release.signingConfig = signingConfigs.release
-        buildTypes.debug.signingConfig = signingConfigs.release
         signingConfigs.release.storeFile = file(properties.get("chiakiKeystore"))
         signingConfigs.release.storePassword = properties.get("chiakiKeystorePW")
         signingConfigs.release.keyAlias = properties.get("chiakiKeyAlias")
