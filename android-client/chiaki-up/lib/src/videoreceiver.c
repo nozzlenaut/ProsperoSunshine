@@ -32,9 +32,12 @@ CHIAKI_EXPORT void chiaki_video_receiver_fini(ChiakiVideoReceiver *video_receive
 
 CHIAKI_EXPORT void chiaki_video_receiver_stream_info(ChiakiVideoReceiver *video_receiver, ChiakiVideoProfile *profiles, size_t profiles_count)
 {
-	if(video_receiver->profiles_count > 0)
+	if(video_receiver->profiles_count > 0 || profiles_count > CHIAKI_VIDEO_PROFILES_MAX || !profiles_count)
 	{
-		CHIAKI_LOGE(video_receiver->log, "Video Receiver profiles already set");
+		CHIAKI_LOGE(video_receiver->log, "Invalid or duplicate video profiles");
+		// The caller transfers header ownership even when rejecting the profile list.
+		for(size_t i = 0; i < profiles_count && i < CHIAKI_VIDEO_PROFILES_MAX; i++)
+			free(profiles[i].header);
 		return;
 	}
 
@@ -61,22 +64,11 @@ CHIAKI_EXPORT void chiaki_video_receiver_av_packet(ChiakiVideoReceiver *video_re
 		return;
 	}
 
-	// check adaptive stream index
-	if(video_receiver->profile_cur < 0 || video_receiver->profile_cur != packet->adaptive_stream_index)
+	// Reject invalid profiles before accessing the profile array.
+	if(packet->adaptive_stream_index >= video_receiver->profiles_count)
 	{
-		if(packet->adaptive_stream_index >= video_receiver->profiles_count)
-		{
-			CHIAKI_LOGE(video_receiver->log, "Packet has invalid adaptive stream index %lu >= %lu",
-					(unsigned int)packet->adaptive_stream_index,
-					(unsigned int)video_receiver->profiles_count);
-			return;
-		}
-		video_receiver->profile_cur = packet->adaptive_stream_index;
-
-		ChiakiVideoProfile *profile = video_receiver->profiles + video_receiver->profile_cur;
-		CHIAKI_LOGI(video_receiver->log, "Switched to profile %d, resolution: %ux%u", video_receiver->profile_cur, profile->width, profile->height);
-		if(video_receiver->session->video_sample_cb)
-			video_receiver->session->video_sample_cb(profile->header, profile->header_sz, video_receiver->session->video_sample_cb_user);
+		CHIAKI_LOGW(video_receiver->log, "Invalid adaptive stream index %u", (unsigned int)packet->adaptive_stream_index);
+		return;
 	}
 
 	// next frame?
@@ -99,10 +91,38 @@ CHIAKI_EXPORT void chiaki_video_receiver_av_packet(ChiakiVideoReceiver *video_re
 		}
 
 		video_receiver->frame_index_cur = frame_index;
-		chiaki_frame_processor_alloc_frame(&video_receiver->frame_processor, packet);
+		// The previous frame is finished before submitting a new profile header.
+		ChiakiErrorCode err = chiaki_frame_processor_alloc_frame(&video_receiver->frame_processor, packet);
+		if(err != CHIAKI_ERR_SUCCESS)
+		{
+			video_receiver->frame_index_prev = frame_index;
+			CHIAKI_LOGW(video_receiver->log, "Failed to allocate video frame: %d", (int)err);
+			return;
+		}
 	}
 
-	chiaki_frame_processor_put_unit(&video_receiver->frame_processor, packet);
+	if(!video_receiver->frame_processor.frame_valid)
+		return;
+
+	if(video_receiver->profile_cur != packet->adaptive_stream_index)
+	{
+		// A profile must not change mid-frame. Retry a rejected header on a new frame.
+		if(video_receiver->frame_processor.units_source_received || video_receiver->frame_processor.units_fec_received)
+			return;
+		ChiakiVideoProfile *profile = video_receiver->profiles + packet->adaptive_stream_index;
+		if(video_receiver->session->video_sample_cb &&
+				!video_receiver->session->video_sample_cb(profile->header, profile->header_sz, video_receiver->session->video_sample_cb_user))
+		{
+			video_receiver->profile_cur = -1;
+			video_receiver->frame_processor.frame_valid = false;
+			video_receiver->frame_index_prev = frame_index;
+			return;
+		}
+		video_receiver->profile_cur = packet->adaptive_stream_index;
+		CHIAKI_LOGI(video_receiver->log, "Switched to profile %d, resolution: %ux%u", video_receiver->profile_cur, profile->width, profile->height);
+	}
+	if(chiaki_frame_processor_put_unit(&video_receiver->frame_processor, packet) != CHIAKI_ERR_SUCCESS)
+		return;
 
 	// if we are currently building up a frame
 	if(video_receiver->frame_index_cur != video_receiver->frame_index_prev)
@@ -121,7 +141,8 @@ static ChiakiErrorCode chiaki_video_receiver_flush_frame(ChiakiVideoReceiver *vi
 	size_t frame_size;
 	ChiakiFrameProcessorFlushResult flush_result = chiaki_frame_processor_flush(&video_receiver->frame_processor, &frame, &frame_size);
 
-	if(flush_result == CHIAKI_FRAME_PROCESSOR_FLUSH_RESULT_FAILED
+	video_receiver->frame_index_prev = video_receiver->frame_index_cur;
+	if(!frame_size || flush_result == CHIAKI_FRAME_PROCESSOR_FLUSH_RESULT_FAILED
 #ifndef FLUSH_CORRUPT_FRAMES
 		|| flush_result == CHIAKI_FRAME_PROCESSOR_FLUSH_RESULT_FEC_FAILED
 #endif
@@ -145,10 +166,8 @@ static ChiakiErrorCode chiaki_video_receiver_flush_frame(ChiakiVideoReceiver *vi
 		}
 	}
 
-	video_receiver->frame_index_prev = video_receiver->frame_index_cur;
-
 	if(succ)
 		video_receiver->frame_index_prev_complete = video_receiver->frame_index_cur;
 
-	return CHIAKI_ERR_SUCCESS;
+	return succ ? CHIAKI_ERR_SUCCESS : CHIAKI_ERR_UNKNOWN;
 }

@@ -12,6 +12,7 @@ add_executable(chiaki-unit
 		keystate.c
 		reorderqueue.c
 		fec.c
+		frameprocessor.c
 		test_log.c
 		test_log.h
 		regist.c)

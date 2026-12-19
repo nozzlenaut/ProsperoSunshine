@@ -10,6 +10,7 @@ extern MunitTest tests_rpcrypt[];
 extern MunitTest tests_gkcrypt[];
 extern MunitTest tests_takion[];
 extern MunitTest tests_fec[];
+extern MunitTest tests_frameprocessor[];
 extern MunitTest tests_regist[];
 
 static MunitSuite suites[] = {
@@ -76,6 +77,7 @@ static MunitSuite suites[] = {
 		1,
 		MUNIT_SUITE_OPTION_NONE
 	},
+	{ "/frameprocessor", tests_frameprocessor, NULL, 1, MUNIT_SUITE_OPTION_NONE },
 	{ NULL, NULL, NULL, 0, MUNIT_SUITE_OPTION_NONE }
 };
 
