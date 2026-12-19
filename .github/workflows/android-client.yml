@@ -84,6 +84,8 @@ jobs:
             ~/.gradle/caches
             ~/.gradle/wrapper
           key: prospero-android-gradle13-kotlin2221-room272-v1
+      - name: Check runtime layout class references
+        run: python3 android-client/scripts/check-layout-classes.py
       - name: Compile Android application
         working-directory: android-client/chiaki-up/android
         run: ./gradlew --no-daemon --stacktrace :app:compileDebugKotlin
@@ -101,7 +103,7 @@ jobs:
         shell: bash
         run: |
           mkdir -p android-artifacts
-          cp android-client/chiaki-up/android/app/build/outputs/apk/debug/app-debug.apk android-artifacts/Prospero-Remote-0.1.0-dev-arm64.apk
+          cp android-client/chiaki-up/android/app/build/outputs/apk/debug/app-debug.apk android-artifacts/Prospero-Remote-0.1.1-dev-arm64.apk
           "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --verbose android-artifacts/*.apk
           "$ANDROID_HOME/build-tools/35.0.0/zipalign" -c -P 16 -v 4 android-artifacts/*.apk
           unzip -l android-artifacts/*.apk | grep 'lib/arm64-v8a/libchiaki-jni.so'
