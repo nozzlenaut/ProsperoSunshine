@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LicenseRef-AGPL-3.0-only-OpenSSL
 
 #include "video-decoder.h"
+#include "frame-pacer.h"
 
 #include <media/NdkMediaCodec.h>
 #include <media/NdkMediaFormat.h>
@@ -13,7 +14,7 @@
 
 static void *android_chiaki_video_decoder_output_thread_func(void *user);
 
-ChiakiErrorCode android_chiaki_video_decoder_init(AndroidChiakiVideoDecoder *decoder, ChiakiLog *log, int32_t target_width, int32_t target_height, ChiakiCodec codec)
+ChiakiErrorCode android_chiaki_video_decoder_init(AndroidChiakiVideoDecoder *decoder, ChiakiLog *log, int32_t target_width, int32_t target_height, ChiakiCodec codec, uint32_t fps)
 {
 	decoder->log = log;
 	decoder->codec = NULL;
@@ -25,6 +26,11 @@ ChiakiErrorCode android_chiaki_video_decoder_init(AndroidChiakiVideoDecoder *dec
 	atomic_init(&decoder->input_wait_us, 0);
 	atomic_init(&decoder->input_attempts, 0);
 	atomic_init(&decoder->low_latency_active, false);
+    atomic_init(&decoder->pacing_wait_us, 0);
+    atomic_init(&decoder->ready_interval_error_us, 0);
+    atomic_init(&decoder->ready_long_gaps, 0);
+    atomic_init(&decoder->pacing_resyncs, 0);
+    decoder->target_fps = fps == 30 ? 30 : 60;
 	decoder->target_width = target_width;
 	decoder->target_height = target_height;
 	decoder->target_codec = codec;
@@ -61,8 +67,9 @@ static void kill_decoder(AndroidChiakiVideoDecoder *decoder)
 	}
 	if(decoder->window)
 	{
-		ANativeWindow_release(decoder->window);
-		decoder->window = NULL;
+		ANativeWindow_setFrameRate(decoder->window, 0, ANATIVEWINDOW_FRAME_RATE_COMPATIBILITY_DEFAULT);
+        ANativeWindow_release(decoder->window);
+        decoder->window = NULL;
 	}
 }
 
@@ -100,8 +107,10 @@ bool android_chiaki_video_decoder_set_surface(AndroidChiakiVideoDecoder *decoder
 		media_status_t r = AMediaCodec_setOutputSurface(decoder->codec, window);
 		if(r == AMEDIA_OK)
 		{
-			ANativeWindow_release(decoder->window);
-			decoder->window = window;
+			ANativeWindow_setFrameRate(decoder->window, 0, ANATIVEWINDOW_FRAME_RATE_COMPATIBILITY_DEFAULT);
+            ANativeWindow_release(decoder->window);
+            decoder->window = window;
+            ANativeWindow_setFrameRate(window, (float)decoder->target_fps, ANATIVEWINDOW_FRAME_RATE_COMPATIBILITY_FIXED_SOURCE);
 			success = true;
 		}
 		else
@@ -170,7 +179,10 @@ bool android_chiaki_video_decoder_set_surface(AndroidChiakiVideoDecoder *decoder
 	chiaki_mutex_lock(&decoder->codec_mutex);
 	decoder->codec = codec;
 	decoder->window = window;
-	decoder->shutdown_output = false;
+    // Hint only: Android can retain the current refresh rate if a seamless
+    // switch to the requested cadence is not supported.
+    ANativeWindow_setFrameRate(window, (float)decoder->target_fps, ANATIVEWINDOW_FRAME_RATE_COMPATIBILITY_FIXED_SOURCE);
+    decoder->shutdown_output = false;
 	ChiakiErrorCode err = chiaki_thread_create(&decoder->output_thread, android_chiaki_video_decoder_output_thread_func, decoder);
 	if(err == CHIAKI_ERR_SUCCESS)
 		decoder->output_thread_started = true;
@@ -248,6 +260,7 @@ static void *android_chiaki_video_decoder_output_thread_func(void *user)
 	chiaki_mutex_lock(&decoder->codec_mutex);
 	AMediaCodec *codec = decoder->codec;
 	chiaki_mutex_unlock(&decoder->codec_mutex);
+	FramePacer pacer = {0};
 	while(codec)
 	{
 		chiaki_mutex_lock(&decoder->codec_mutex);
@@ -260,7 +273,15 @@ static void *android_chiaki_video_decoder_output_thread_func(void *user)
 		if(status >= 0)
 		{
 			bool render = info.size > 0 && !(info.flags & AMEDIACODEC_BUFFER_FLAG_CODEC_CONFIG);
-			media_status_t release = AMediaCodec_releaseOutputBuffer(codec, (size_t)status, render);
+			uint64_t ready = chiaki_time_now_monotonic_us();
+            FramePacerResult pacing = {0};
+            if(render)
+                pacing = frame_pacer_next(&pacer, ready, decoder->target_fps);
+            // Timestamp is in MONOTONIC nanoseconds, not the frame's
+            // presentation timestamp or the arrival time in microseconds.
+            media_status_t release = render
+                ? AMediaCodec_releaseOutputBufferAtTime(codec, (size_t)status, (int64_t)(pacing.target_us * 1000))
+                : AMediaCodec_releaseOutputBuffer(codec, (size_t)status, false);
 			if(release != AMEDIA_OK)
 			{
 				CHIAKI_LOGE(decoder->log, "Video output release failed: %d", (int)release);
@@ -268,10 +289,13 @@ static void *android_chiaki_video_decoder_output_thread_func(void *user)
 			}
 			if(render)
 			{
-				uint64_t now = chiaki_time_now_monotonic_us();
-				atomic_fetch_add_explicit(&decoder->output_frames, 1, memory_order_relaxed);
-				if(info.presentationTimeUs > 0 && now >= (uint64_t)info.presentationTimeUs)
-					atomic_fetch_add_explicit(&decoder->output_delay_us, now - (uint64_t)info.presentationTimeUs, memory_order_relaxed);
+				atomic_fetch_add_explicit(&decoder->pacing_wait_us, pacing.target_us - ready, memory_order_relaxed);
+                atomic_fetch_add_explicit(&decoder->ready_interval_error_us, pacing.interval_error_us, memory_order_relaxed);
+                atomic_fetch_add_explicit(&decoder->ready_long_gaps, pacing.long_gap, memory_order_relaxed);
+                atomic_fetch_add_explicit(&decoder->pacing_resyncs, pacing.resync, memory_order_relaxed);
+                if(info.presentationTimeUs > 0 && ready >= (uint64_t)info.presentationTimeUs)
+                    atomic_fetch_add_explicit(&decoder->output_delay_us, ready - (uint64_t)info.presentationTimeUs, memory_order_relaxed);
+                atomic_fetch_add_explicit(&decoder->output_frames, 1, memory_order_release);
 			}
 			if(info.flags & AMEDIACODEC_BUFFER_FLAG_END_OF_STREAM)
 				break;
@@ -289,3 +313,4 @@ static void *android_chiaki_video_decoder_output_thread_func(void *user)
 	chiaki_mutex_unlock(&decoder->codec_mutex);
 	return NULL;
 }
+

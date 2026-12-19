@@ -22,6 +22,7 @@ typedef struct android_chiaki_audio_stats_t
 	uint64_t trimmed_bytes;
 	uint64_t buffered_us;
 	uint64_t route_errors;
+    uint64_t resume_target_us;
 } AndroidChiakiAudioStats;
 void android_chiaki_audio_output_stats(void *audio_output, AndroidChiakiAudioStats *stats);
 
@@ -30,3 +31,4 @@ void android_chiaki_audio_output_stats(void *audio_output, AndroidChiakiAudioSta
 #endif
 
 #endif //CHIAKI_JNI_AUDIO_OUTPUT_H
+

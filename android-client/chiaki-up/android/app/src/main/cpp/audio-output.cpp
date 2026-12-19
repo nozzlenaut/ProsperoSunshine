@@ -2,7 +2,8 @@
 
 #include "audio-output.h"
 
-#include "circular-buf.hpp"
+#include "pcm-ring.hpp"
+#include "audio-buffer-policy.hpp"
 
 #include <chiaki/log.h>
 #include <chiaki/thread.h>
@@ -13,15 +14,10 @@
 #include <chiaki/time.h>
 #include <algorithm>
 
-#define BUFFER_CHUNK_SIZE 1024
-// A small jitter reservoir prevents continuously alternating audio and
-// silence when packets arrive in bursts. The PCM queue remains bounded.
-#define BUFFER_CHUNKS_COUNT 32
-#define MAX_BACKLOG_US 120000
-#define TARGET_BACKLOG_US 80000
-#define RESUME_BACKLOG_US 45000
-
-using AudioBuffer = CircularBuffer<BUFFER_CHUNKS_COUNT, BUFFER_CHUNK_SIZE>;
+// About 170ms of storage for 48kHz stereo; the playback policy keeps
+// normal latency well below this hard memory limit.
+#define PCM_CAPACITY 32768
+using AudioBuffer = PcmRing<PCM_CAPACITY>;
 
 class AudioOutput;
 
@@ -43,20 +39,18 @@ struct AudioOutput
 	oboe::ManagedStream stream;
 	AudioOutputCallback stream_callback;
 	AudioBuffer buf;
-	std::atomic<uint64_t> bytes_written{0}, bytes_read{0};
+	std::atomic<uint64_t> resume_target_us{45000};
 	std::atomic<uint64_t> underruns{0}, overruns{0}, trimmed_bytes{0}, route_errors{0};
 	std::atomic<uint64_t> bytes_per_second{0};
 	std::atomic<bool> reopen_requested{false};
 	uint32_t channels = 0, rate = 0;
-	bool rebuffering = true; // owned by the audio callback while stream is open
+	AudioBufferPolicy policy; // owned by the audio callback while stream is open
 	unsigned int reopen_attempts = 0;
 	uint64_t next_reopen_us = 0;
 
 	uint64_t bufferedBytes() const
 	{
-		uint64_t written = bytes_written.load(std::memory_order_acquire);
-		uint64_t read = bytes_read.load(std::memory_order_acquire);
-		return written > read ? std::min<uint64_t>(written-read, BUFFER_CHUNKS_COUNT * BUFFER_CHUNK_SIZE) : 0;
+		return buf.available();
 	}
 
 	AudioOutput() : stream_callback(this) {}
@@ -93,10 +87,9 @@ static bool open_audio(AudioOutput *ao)
 	uint32_t channels = ao->channels, rate = ao->rate;
 	// The previous decoder worker has joined; close the previous stream first.
 	ao->stream = nullptr;
-	ao->buf.Flush();
-	ao->rebuffering = true;
-	ao->bytes_written.store(0);
-	ao->bytes_read.store(0);
+	ao->buf.reset();
+    ao->policy = {};
+    ao->resume_target_us.store(ao->policy.resume_us);
 	ao->bytes_per_second.store((uint64_t)channels * rate * sizeof(int16_t));
 	ao->reopen_requested.store(false);
 
@@ -176,8 +169,8 @@ extern "C" void android_chiaki_audio_output_frame(int16_t *buf, size_t samples_c
 		return;
 
 	size_t buf_size = samples_count * sizeof(int16_t);
-	size_t pushed = ao->buf.Push(reinterpret_cast<uint8_t *>(buf), buf_size);
-	ao->bytes_written.fetch_add(pushed, std::memory_order_release);
+	size_t pushed = ao->buf.push(reinterpret_cast<uint8_t *>(buf), buf_size,
+        static_cast<size_t>(ao->channels) * sizeof(int16_t));
 	if(pushed < buf_size)
 		ao->overruns.fetch_add(1, std::memory_order_relaxed);
 }
@@ -197,47 +190,42 @@ oboe::DataCallbackResult AudioOutputCallback::onAudioReady(oboe::AudioStream *st
 	size_t buf_size_requested = static_cast<size_t>(bytes_per_frame) * static_cast<size_t>(num_frames);
 	auto buf = reinterpret_cast<uint8_t *>(audio_data);
 
-	// Only the consumer discards old PCM. Keep sample/frame alignment and
-	// trim only when backlog is excessive; never grow latency without bound.
-	uint64_t bps = audio_output->bytes_per_second.load();
-	uint64_t buffered = audio_output->bufferedBytes();
-	if(audio_output->rebuffering)
-	{
-		uint64_t target = std::min<uint64_t>(bps * RESUME_BACKLOG_US / 1000000, BUFFER_CHUNK_SIZE * (BUFFER_CHUNKS_COUNT - 2));
-		if(bps && buffered < std::max<uint64_t>(target, buf_size_requested))
-		{
-			memset(buf, 0, buf_size_requested);
-			return oboe::DataCallbackResult::Continue;
-		}
-		audio_output->rebuffering = false;
-	}
-	if(bps && buffered * 1000000 > bps * MAX_BACKLOG_US)
-	{
-		size_t skip = (size_t)(buffered - bps * TARGET_BACKLOG_US / 1000000);
-		skip -= skip % (size_t)bytes_per_frame;
-		uint8_t discarded[BUFFER_CHUNK_SIZE];
-		while(skip)
-		{
-			size_t chunk = std::min(skip, sizeof(discarded));
-			chunk -= chunk % (size_t)bytes_per_frame;
-			if(!chunk) break;
-			size_t consumed = audio_output->buf.Pop(discarded, chunk);
-			audio_output->bytes_read.fetch_add(consumed, std::memory_order_release);
-			audio_output->trimmed_bytes.fetch_add(consumed, std::memory_order_relaxed);
-			if(consumed < chunk) break;
-			skip -= consumed;
-		}
-	}
-	size_t buf_size_delivered = audio_output->buf.Pop(buf, buf_size_requested);
-	audio_output->bytes_read.fetch_add(buf_size_delivered, std::memory_order_release);
-	//CHIAKI_LOGW(audio_output->log, "Delivered %llu", (unsigned long long)buf_size_delivered);
+    // Only this callback discards old PCM. The ring reports exactly the
+    // bytes available to read, including a producer's partial final chunk.
+    uint64_t bps = audio_output->bytes_per_second.load();
+    uint64_t buffered = audio_output->bufferedBytes();
+    auto &policy = audio_output->policy;
+    if(policy.rebuffering)
+    {
+        uint64_t target = std::min<uint64_t>(bps * policy.resume_us / 1000000, PCM_CAPACITY * 3 / 4);
+        if(bps && buffered < std::max<uint64_t>(target, buf_size_requested))
+        {
+            memset(buf, 0, buf_size_requested);
+            return oboe::DataCallbackResult::Continue;
+        }
+        policy.rebuffering = false;
+    }
 
-	if(buf_size_delivered < buf_size_requested)
-	{
-		audio_output->underruns.fetch_add(1, std::memory_order_relaxed);
-		audio_output->rebuffering = true;
-		memset(buf + buf_size_delivered, 0, buf_size_requested - buf_size_delivered);
-	}
+    // Gently catch up after a burst, rather than removing a large
+    // audible chunk of PCM at once. Align every operation to a PCM frame.
+    uint64_t backlog_us = bps ? buffered * 1000000 / bps : 0;
+    size_t skip = static_cast<size_t>(bps * policy.trim_us(backlog_us) / 1000000);
+    if(buffered > buf_size_requested)
+        skip = std::min<size_t>(skip, buffered - buf_size_requested);
+    else
+        skip = 0;
+    size_t consumed = audio_output->buf.pop(nullptr, skip, bytes_per_frame);
+    audio_output->trimmed_bytes.fetch_add(consumed, std::memory_order_relaxed);
+    size_t delivered = audio_output->buf.pop(buf, buf_size_requested, bytes_per_frame);
+    if(delivered < buf_size_requested)
+    {
+        audio_output->underruns.fetch_add(1, std::memory_order_relaxed);
+        policy.starved();
+        memset(buf + delivered, 0, buf_size_requested - delivered);
+    }
+    else
+        policy.played(num_frames, stream->getSampleRate());
+    audio_output->resume_target_us.store(policy.resume_us, std::memory_order_relaxed);
 
 	return oboe::DataCallbackResult::Continue;
 }
@@ -266,6 +254,8 @@ extern "C" void android_chiaki_audio_output_stats(void *audio_output, AndroidChi
 	stats->overruns = ao->overruns.load();
 	stats->trimmed_bytes = ao->trimmed_bytes.load();
 	stats->route_errors = ao->route_errors.load();
+    stats->resume_target_us = ao->resume_target_us.load();
 	uint64_t bps = ao->bytes_per_second.load();
 	stats->buffered_us = bps ? ao->bufferedBytes() * 1000000 / bps : 0;
 }
+

@@ -167,7 +167,7 @@ class StreamActivity : AppCompatActivity(), View.OnSystemUiVisibilityChangeListe
 	{
 		// JNI returns cumulative counters in a fixed order. Output FPS denotes
 		// buffers released for rendering, not a measured physical display refresh.
-		if(values.size < 27) return
+		if(values.size < 32) return
 		val now = SystemClock.elapsedRealtime()
 		val old = previousStats
 		val elapsed = ((now - previousStatsMs) / 1000.0).coerceAtLeast(0.001)
@@ -199,8 +199,13 @@ class StreamActivity : AppCompatActivity(), View.OnSystemUiVisibilityChangeListe
 			appendLine("Units: reordered ${diff(24)} | late ${diff(25)} | rejected ${diff(26)}")
 			appendLine("Decoder delay: $decoder | input wait: $wait")
 			appendLine("Decoder input drops: ${diff(10)}")
+            val paced = if(diff(8) > 0) n(diff(27)/diff(8)/1000.0) else "—"
+            val jitter = if(diff(8) > 0) n(diff(28)/diff(8)/1000.0) else "—"
+            appendLine("Pacing hold: $paced ms | ready jitter: $jitter ms")
+            appendLine("Ready gaps: ${diff(29)} | pacing resyncs: ${diff(30)}")
 			appendLine("Startup RTT: $rtt")
-			append("Audio queued: ${n(values[17]/1000.0)} ms | underruns / overruns: ${diff(14)} / ${diff(15)}")
+			appendLine("Audio queued: ${n(values[17]/1000.0)} ms | underruns / overruns: ${diff(14)} / ${diff(15)}")
+            append("Audio recovery target: ${n(values[31]/1000.0)} ms")
 			if(diff(16) > 0 || diff(18) > 0)
 				append("\nAudio trimmed: ${diff(16)} B | route errors: ${diff(18)}")
 		}
@@ -655,3 +660,4 @@ class TextureViewTransform(private val videoProfile: ConnectVideoProfile, privat
 
 
 data class Resolution(val width: Float, val height: Float)
+

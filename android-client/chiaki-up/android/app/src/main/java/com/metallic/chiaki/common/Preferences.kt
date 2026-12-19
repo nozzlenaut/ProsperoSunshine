@@ -157,7 +157,12 @@ class Preferences(context: Context)
 			Codec.values().firstOrNull { it.value == sharedPreferences.getString(prefix + "codec", null) } ?: this.codec
 		val bitrate = if(sharedPreferences.contains(prefix + "bitrate"))
 			sharedPreferences.getInt(prefix + "bitrate", 0).takeIf { it > 0 }?.let(::validateBitrate)
-		else this.bitrate ?: if(!host.target.isPS5) minOf(5000, ConnectVideoProfile.preset(resolution.preset, fps.preset, codec.codec).bitrate) else null
+		else this.bitrate ?: if(!host.target.isPS5) {
+            // Proven G2 LAN profile; keep existing saved global and per-console
+            // choices untouched. Other resolutions retain conservative defaults.
+            if(resolution == Resolution.RES_720P && fps == FPS.FPS_60) 15000
+            else minOf(5000, ConnectVideoProfile.preset(resolution.preset, fps.preset, codec.codec).bitrate)
+        } else null
 		return ConsoleProfile(resolution, fps, codec, bitrate)
 	}
 
@@ -189,3 +194,4 @@ class Preferences(context: Context)
 		set(value) { sharedPreferences.edit().putBoolean("stream_stats_overlay", value).apply() }
 
 }
+

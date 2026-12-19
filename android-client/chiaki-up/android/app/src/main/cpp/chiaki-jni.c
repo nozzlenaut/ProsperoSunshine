@@ -321,7 +321,7 @@ JNIEXPORT void JNICALL JNI_FCN(sessionCreate)(JNIEnv *env, jobject obj, jobject 
 	atomic_init(&session->units_too_late, 0);
 	atomic_init(&session->units_rejected, 0);
 	err = android_chiaki_video_decoder_init(&session->video_decoder, log, connect_info.video_profile.width, connect_info.video_profile.height,
-			connect_info.ps5 ? connect_info.video_profile.codec : CHIAKI_CODEC_H264);
+			connect_info.ps5 ? connect_info.video_profile.codec : CHIAKI_CODEC_H264, connect_info.video_profile.max_fps);
 	if(err != CHIAKI_ERR_SUCCESS)
 	{
 		free(session);
@@ -483,7 +483,10 @@ JNIEXPORT jlongArray JNICALL JNI_FCN(sessionStats)(JNIEnv *env, jobject obj, jlo
 		(jlong)atomic_load(&session->frames_decoder_rejected),
 		(jlong)atomic_load(&session->units_reordered),
 		(jlong)atomic_load(&session->units_too_late),
-		(jlong)atomic_load(&session->units_rejected)
+		(jlong)atomic_load(&session->units_rejected),
+        (jlong)atomic_load(&video->pacing_wait_us), (jlong)atomic_load(&video->ready_interval_error_us),
+        (jlong)atomic_load(&video->ready_long_gaps), (jlong)atomic_load(&video->pacing_resyncs),
+        (jlong)audio.resume_target_us
 	};
 	jsize count = sizeof(values) / sizeof(values[0]);
 	jlongArray result = E->NewLongArray(env, count);
@@ -914,3 +917,4 @@ JNIEXPORT void JNICALL JNI_FCN(registFree)(JNIEnv *env, jobject obj, jlong ptr)
 	android_chiaki_regist_fini_partial(env, regist);
 	free(regist);
 }
+
