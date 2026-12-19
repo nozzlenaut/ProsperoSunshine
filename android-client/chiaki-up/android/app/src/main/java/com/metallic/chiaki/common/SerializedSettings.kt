@@ -10,6 +10,7 @@ import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.gameblabla.chiaki.R
 import com.gameblabla.chiaki.lib.Target
 import com.squareup.moshi.*
+import com.squareup.moshi.kotlin.reflect.KotlinJsonAdapterFactory
 import io.reactivex.Completable
 import io.reactivex.Flowable
 import io.reactivex.Single
@@ -22,7 +23,7 @@ import io.reactivex.schedulers.Schedulers
 import okio.Buffer
 import java.io.IOException
 
-@JsonClass(generateAdapter = true)
+@JsonClass(generateAdapter = false)
 class SerializedRegisteredHost(
 	@Json(name = "target") val target: Target,
 	@Json(name = "ap_ssid") val apSsid: String?,
@@ -49,13 +50,13 @@ class SerializedRegisteredHost(
 	)
 }
 
-@JsonClass(generateAdapter = true)
+@JsonClass(generateAdapter = false)
 class SerializedManualHost(
 	@Json(name = "host") val host: String,
 	@Json(name = "server_mac") val serverMac: MacAddress?
 )
 
-@JsonClass(generateAdapter = true)
+@JsonClass(generateAdapter = false)
 data class SerializedSettings(
 	@Json(name = "registered_hosts") val registeredHosts: List<SerializedRegisteredHost>,
 	@Json(name = "manual_hosts") val manualHosts: List<SerializedManualHost>
@@ -91,6 +92,7 @@ private fun moshi() =
 	Moshi.Builder()
 	.add(MacAddressJsonAdapter())
 	.add(ByteArrayJsonAdapter())
+	.addLast(KotlinJsonAdapterFactory())
 	.build()
 
 private fun Moshi.serializedSettingsAdapter() =

@@ -79,10 +79,10 @@ jobs:
         run: bash android-client/scripts/bootstrap-submodules.sh
       - name: Compile Android application
         working-directory: android-client/chiaki-up/android
-        run: ./gradlew --no-daemon :app:compileDebugKotlin
+        run: ./gradlew --no-daemon --stacktrace :app:compileDebugKotlin
       - name: Build Android test APK (ARM64)
         working-directory: android-client/chiaki-up/android
-        run: ./gradlew --no-daemon :app:assembleDebug
+        run: ./gradlew --no-daemon --stacktrace :app:assembleDebug
       - name: Verify and stage APK
         shell: bash
         run: |
