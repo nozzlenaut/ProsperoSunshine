@@ -19,7 +19,9 @@ target_link_libraries(chiaki-jni chiaki-lib)
 find_library(ANDROID_LIB_LOG log)
 find_library(ANDROID_LIB_MEDIANDK mediandk)
 find_library(ANDROID_LIB_ANDROID android)
-target_link_libraries(chiaki-jni "${ANDROID_LIB_LOG}" "${ANDROID_LIB_MEDIANDK}" "${ANDROID_LIB_ANDROID}")
+# API 30 frame-rate hints are exported by libnativewindow, not libandroid.
+find_library(ANDROID_LIB_NATIVEWINDOW nativewindow)
+target_link_libraries(chiaki-jni "${ANDROID_LIB_LOG}" "${ANDROID_LIB_MEDIANDK}" "${ANDROID_LIB_ANDROID}" "${ANDROID_LIB_NATIVEWINDOW}")
 
 add_subdirectory(src/main/cpp/oboe)
 # The pinned Oboe version predates NDK r29's Clang. Replace deprecated -Ofast
