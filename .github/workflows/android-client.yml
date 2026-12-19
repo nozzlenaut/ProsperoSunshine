@@ -77,9 +77,23 @@ jobs:
           sdkmanager --sdk_root="$ANDROID_HOME" "platforms;android-35" "build-tools;35.0.0" "ndk;29.0.14206865" "cmake;3.22.1"
       - name: Initialize pinned native dependencies
         run: bash android-client/scripts/bootstrap-submodules.sh
+      - uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684
+        id: gradle-cache
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: prospero-android-gradle13-kotlin2221-room272-v1
       - name: Compile Android application
         working-directory: android-client/chiaki-up/android
         run: ./gradlew --no-daemon --stacktrace :app:compileDebugKotlin
+      - uses: actions/cache/save@5a3ec84eff668545956fd18022155c47e93e2684
+        if: steps.gradle-cache.outputs.cache-hit != 'true'
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: prospero-android-gradle13-kotlin2221-room272-v1
       - name: Build Android test APK (ARM64)
         working-directory: android-client/chiaki-up/android
         run: ./gradlew --no-daemon --stacktrace :app:assembleDebug

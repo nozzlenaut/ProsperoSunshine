@@ -18,9 +18,29 @@ if(ANDROID_ABI)
 		set(OPENSSL_OS_COMPILER "android-x86_64")
 	endif()
 
-	set(OPENSSL_CONFIG_EXTRA_ARGS "-D__ANDROID_API__=${CMAKE_SYSTEM_VERSION}")
+	# Android's legacy CMake toolchain can set CMAKE_SYSTEM_VERSION to 1.
+	# Use the actual NDK API level from the Gradle-selected platform.
+	if(ANDROID_PLATFORM MATCHES "^android-([0-9]+)$")
+		set(OPENSSL_ANDROID_API "${CMAKE_MATCH_1}")
+	elseif(ANDROID_PLATFORM_LEVEL MATCHES "^[0-9]+$")
+		set(OPENSSL_ANDROID_API "${ANDROID_PLATFORM_LEVEL}")
+	elseif(ANDROID_NATIVE_API_LEVEL MATCHES "^[0-9]+$")
+		set(OPENSSL_ANDROID_API "${ANDROID_NATIVE_API_LEVEL}")
+	elseif(CMAKE_C_COMPILER_TARGET MATCHES "android([0-9]+)$")
+		set(OPENSSL_ANDROID_API "${CMAKE_MATCH_1}")
+	else()
+		message(FATAL_ERROR "Unable to determine Android API for OpenSSL")
+	endif()
+	if(OPENSSL_ANDROID_API LESS 21)
+		message(FATAL_ERROR "Invalid OpenSSL Android API: ${OPENSSL_ANDROID_API}")
+	endif()
+	message(STATUS "OpenSSL Android target: ${OPENSSL_OS_COMPILER}, API ${OPENSSL_ANDROID_API}")
+	set(OPENSSL_CONFIG_EXTRA_ARGS "-D__ANDROID_API__=${OPENSSL_ANDROID_API}")
 	get_filename_component(ANDROID_NDK_BIN_PATH "${CMAKE_C_COMPILER}" DIRECTORY)
-	set(OPENSSL_BUILD_ENV "ANDROID_NDK_HOME=${ANDROID_NDK}" "PATH=${ANDROID_NDK_BIN_PATH}:$ENV{PATH}")
+	# OpenSSL 3 checks ROOT and NDK, not HOME. Override all three because the
+	# runner may have another NDK in its environment.
+	set(OPENSSL_BUILD_ENV "ANDROID_NDK_ROOT=${ANDROID_NDK}" "ANDROID_NDK=${ANDROID_NDK}"
+		"ANDROID_NDK_HOME=${ANDROID_NDK}" "PATH=${ANDROID_NDK_BIN_PATH}:$ENV{PATH}")
 else()
 	if(UNIX AND NOT APPLE AND CMAKE_SIZEOF_VOID_P STREQUAL "8")
 		set(OPENSSL_OS_COMPILER "linux-x86_64")
