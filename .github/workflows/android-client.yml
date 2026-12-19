@@ -12,7 +12,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: prospero-android-${{ github.ref }}
+  group: prospero-android-${{ github.sha }}
   cancel-in-progress: true
 
 jobs:
@@ -34,7 +34,7 @@ jobs:
       - name: Build with updated OpenSSL and test protocol regressions
         working-directory: android-client/chiaki-up
         run: |
-          cmake -S . -B build-regression -G Ninja -DCMAKE_BUILD_TYPE=Debug -DCHIAKI_ENABLE_TESTS=ON -DCHIAKI_ENABLE_GUI=OFF -DCHIAKI_ENABLE_CLI=OFF -DCHIAKI_ENABLE_SETSU=OFF -DCHIAKI_ENABLE_ANDROID=OFF -DCHIAKI_ENABLE_FFMPEG_DECODER=OFF -DCHIAKI_ENABLE_PI_DECODER=OFF -DCHIAKI_LIB_ENABLE_OPUS=OFF -DCHIAKI_USE_SYSTEM_JERASURE=OFF -DCHIAKI_USE_SYSTEM_NANOPB=OFF -DCHIAKI_LIB_OPENSSL_EXTERNAL_PROJECT=ON
+          cmake -S . -B build-regression -G Ninja -DCMAKE_BUILD_TYPE=Debug -DPYTHON_EXECUTABLE=/usr/bin/python3 -DCHIAKI_ENABLE_TESTS=ON -DCHIAKI_ENABLE_GUI=OFF -DCHIAKI_ENABLE_CLI=OFF -DCHIAKI_ENABLE_SETSU=OFF -DCHIAKI_ENABLE_ANDROID=OFF -DCHIAKI_ENABLE_FFMPEG_DECODER=OFF -DCHIAKI_ENABLE_PI_DECODER=OFF -DCHIAKI_LIB_ENABLE_OPUS=OFF -DCHIAKI_USE_SYSTEM_JERASURE=OFF -DCHIAKI_USE_SYSTEM_NANOPB=OFF -DCHIAKI_LIB_OPENSSL_EXTERNAL_PROJECT=ON
           cmake --build build-regression --parallel 4
           ctest --test-dir build-regression --output-on-failure
 
@@ -53,8 +53,28 @@ jobs:
           sudo apt-get install -y --no-install-recommends git make perl python3 python3-protobuf protobuf-compiler
           echo "JAVA_HOME=$JAVA_HOME_17_X64" >> "$GITHUB_ENV"
           echo "$JAVA_HOME_17_X64/bin" >> "$GITHUB_PATH"
+      - name: Bootstrap pinned Android command-line tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          sdk="$RUNNER_TEMP/android-sdk"
+          archive="$RUNNER_TEMP/android-commandline-tools.zip"
+          curl --fail --location --retry 3 -o "$archive" https://dl.google.com/android/repository/commandlinetools-linux-15859902_latest.zip
+          echo "4e4c464f145a7512b57d088ac6c278c03c9eea610886b35a5e0804e74eedf583  $archive" | sha256sum --check
+          mkdir -p "$sdk/cmdline-tools"
+          unzip -q "$archive" -d "$sdk/cmdline-tools"
+          mv "$sdk/cmdline-tools/cmdline-tools" "$sdk/cmdline-tools/latest"
+          echo "ANDROID_HOME=$sdk" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$sdk" >> "$GITHUB_ENV"
+          echo "$sdk/cmdline-tools/latest/bin" >> "$GITHUB_PATH"
       - name: Install pinned Android SDK components
-        run: sdkmanager "platforms;android-35" "build-tools;35.0.0" "ndk;29.0.14206865" "cmake;3.22.1"
+        shell: bash
+        run: |
+          # sdkmanager can use the runner's JDK 21; Gradle uses JDK 17.
+          export JAVA_HOME="${JAVA_HOME_21_X64:-$JAVA_HOME}"
+          # Process substitution avoids a broken-pipe failure from yes under pipefail.
+          sdkmanager --sdk_root="$ANDROID_HOME" --licenses < <(yes)
+          sdkmanager --sdk_root="$ANDROID_HOME" "platforms;android-35" "build-tools;35.0.0" "ndk;29.0.14206865" "cmake;3.22.1"
       - name: Initialize pinned native dependencies
         run: bash android-client/scripts/bootstrap-submodules.sh
       - name: Compile Android application
