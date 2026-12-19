@@ -4,6 +4,7 @@
         android:title="@string/action_wakeup"/>
     <item android:id="@+id/action_edit"
         android:title="@string/action_edit"/>
+    <item android:id="@+id/action_stream_profile" android:title="@string/console_stream_profile"/>
     <item android:id="@+id/action_delete"
         android:title="@string/action_delete" />
 </menu>

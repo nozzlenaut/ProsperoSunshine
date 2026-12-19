@@ -4,7 +4,7 @@ package com.gameblabla.chiaki.stream
 
 import android.animation.Animator
 import android.animation.AnimatorListenerAdapter
-import android.app.AlertDialog
+import androidx.appcompat.app.AlertDialog
 import android.graphics.Matrix
 import android.os.*
 import android.view.*
@@ -27,7 +27,8 @@ import com.gameblabla.chiaki.touchcontrols.TouchControlsFragment
 import com.gameblabla.chiaki.touchcontrols.TouchpadOnlyFragment
 import io.reactivex.disposables.CompositeDisposable
 import io.reactivex.rxkotlin.addTo
-import kotlin.math.min
+import java.util.Locale
+import com.gameblabla.chiaki.lib.RumbleEvent
 
 private sealed class DialogContents
 private object StreamQuitDialog: DialogContents()
@@ -66,6 +67,7 @@ class StreamActivity : AppCompatActivity(), View.OnSystemUiVisibilityChangeListe
 
 		binding = ActivityStreamBinding.inflate(layoutInflater)
 		setContentView(binding.root)
+		supportFragmentManager.fragments.forEach { bindTouchControls(it) }
 		window.decorView.setOnSystemUiVisibilityChangeListener(this)
 
 		viewModel.onScreenControlsEnabled.observe(this, Observer {
@@ -99,28 +101,172 @@ class StreamActivity : AppCompatActivity(), View.OnSystemUiVisibilityChangeListe
 		viewModel.session.state.observe(this, Observer { this.stateChanged(it) })
 		adjustStreamViewAspect()
 
-		if(Preferences(this).rumbleEnabled)
-		{
-			val vibrator = getSystemService(VIBRATOR_SERVICE) as Vibrator
-			viewModel.session.rumbleState.observe(this, Observer {
-				val amplitude = min(255, (it.left.toInt() + it.right.toInt()) / 2)
-				vibrator.cancel()
-				if(amplitude == 0)
-					return@Observer
-				if(Build.VERSION.SDK_INT >= Build.VERSION_CODES.O)
-					vibrator.vibrate(VibrationEffect.createOneShot(1000, amplitude))
-				else
-					vibrator.vibrate(1000)
+		val preferences = viewModel.preferences
+		binding.recenterMotionButton.isVisible = preferences.motionEnabled
+		binding.recenterMotionButton.setOnClickListener {
+			val message = if(viewModel.input.recenterMotion()) R.string.stream_motion_ready else R.string.stream_motion_unavailable
+			android.widget.Toast.makeText(this, message, android.widget.Toast.LENGTH_SHORT).show()
+			showOverlay()
+		}
+		binding.streamStatsSwitch.isChecked = preferences.statsOverlayEnabled
+		binding.streamStatsText.isVisible = preferences.statsOverlayEnabled
+		binding.streamStatsText.setText(R.string.stream_stats_waiting)
+		binding.streamStatsSwitch.setOnCheckedChangeListener { _, checked ->
+			preferences.statsOverlayEnabled = checked
+			binding.streamStatsText.isVisible = checked
+			resetStats()
+			if(checked && resumed) {
+				statsHandler.removeCallbacks(statsTick)
+				statsHandler.post(statsTick)
+			} else statsHandler.removeCallbacks(statsTick)
+			showOverlay()
+		}
+
+		viewModel.input.activeControllerChangedCallback = { stopRumble() }
+		if(preferences.rumbleEnabled)
+			viewModel.session.rumbleState.observe(this, Observer { event ->
+				if(resumed && viewModel.session.state.value == StreamStateConnected)
+				{
+					try { playRumble(event) } catch(e: RuntimeException) { stopRumble() }
+				}
+				else stopRumble()
 			})
+	}
+
+	private var resumed = false
+	private val statsHandler = Handler(Looper.getMainLooper())
+	private var previousStats: LongArray? = null
+	private var previousStatsMs = 0L
+	private val statsTick = object: Runnable {
+		override fun run()
+		{
+			if(!resumed || !viewModel.preferences.statsOverlayEnabled) return
+			viewModel.session.requestStats { values ->
+				if(resumed && viewModel.preferences.statsOverlayEnabled && values != null)
+					updateStats(values)
+			}
+			statsHandler.postDelayed(this, 1000L)
+		}
+	}
+	private fun resetStats()
+	{
+		previousStats = null
+		previousStatsMs = 0L
+		binding.streamStatsText.setText(R.string.stream_stats_waiting)
+	}
+
+	private fun updateStats(values: LongArray)
+	{
+		// JNI returns cumulative counters in a fixed order. Output FPS denotes
+		// buffers released for rendering, not a measured physical display refresh.
+		if(values.size < 20) return
+		val now = SystemClock.elapsedRealtime()
+		val old = previousStats
+		val elapsed = ((now - previousStatsMs) / 1000.0).coerceAtLeast(0.001)
+		previousStats = values
+		previousStatsMs = now
+		if(old == null || old.size != values.size || values[0] < old[0]) return
+		fun diff(i: Int) = (values[i] - old[i]).coerceAtLeast(0L)
+		fun n(value: Double) = String.format(Locale.US, "%.1f", value)
+		val incoming = n(diff(0) / elapsed)
+		val output = n(diff(8) / elapsed)
+		val units = diff(3) + diff(4)
+		val loss = if(units > 0) "${n(diff(4)*100.0/units)}%" else "—"
+		val decoder = if(diff(8) > 0) "${n(diff(9)/diff(8)/1000.0)} ms" else "—"
+		val wait = if(diff(12) > 0) "${n(diff(11)/diff(12)/1000.0)} ms" else "—"
+		val rtt = if(values[7] > 0) "${n(values[7]/1000.0)} ms" else "not measured"
+		val profile = viewModel.connectInfo.videoProfile
+		val requestedCodec = if(!viewModel.connectInfo.ps5 || profile.codec == com.gameblabla.chiaki.lib.Codec.CODEC_H264) "H.264" else "H.265"
+		val mode = if(values[13] != 0L) "low latency" else "standard"
+		val resolution = if(values[5] > 0 && values[6] > 0) "${values[5]}×${values[6]}" else "not negotiated"
+		binding.streamStatsText.text = buildString {
+			appendLine("$resolution  $requestedCodec ($mode)")
+			appendLine("Requested ${profile.maxFPS} FPS / ${n(profile.bitrate/1000.0)} Mbps")
+			appendLine("Video payload: ${n(diff(19)*8.0/elapsed/1000000.0)} Mbps")
+			appendLine("Incoming / output: $incoming / $output FPS")
+			appendLine("Packet loss (seen frames): $loss")
+			appendLine("Dropped / FEC recovered: ${diff(1)} / ${diff(2)}")
+			appendLine("Decoder delay: $decoder | input wait: $wait")
+			appendLine("Decoder input drops: ${diff(10)}")
+			appendLine("Startup RTT: $rtt")
+			append("Audio queued: ${n(values[17]/1000.0)} ms | underruns / overruns: ${diff(14)} / ${diff(15)}")
+			if(diff(16) > 0 || diff(18) > 0)
+				append("\nAudio trimmed: ${diff(16)} B | route errors: ${diff(18)}")
+		}
+	}
+
+	private var controllerVibrator: Vibrator? = null
+	private var deviceVibrator: Vibrator? = null
+	private var controllerManager: VibratorManager? = null
+
+	private fun stopRumble()
+	{
+		try { if(Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) controllerManager?.cancel() } catch(_: RuntimeException) {}
+		controllerManager = null
+		try { controllerVibrator?.cancel() } catch(_: RuntimeException) {}
+		controllerVibrator = null
+		try { deviceVibrator?.cancel() } catch(_: RuntimeException) {}
+		deviceVibrator = null
+	}
+
+	@Suppress("DEPRECATION")
+	private fun playRumble(event: RumbleEvent)
+	{
+		stopRumble()
+		val left = event.left.toInt()
+		val right = event.right.toInt()
+		val amplitude = maxOf(left, right)
+		if(amplitude == 0) return
+		// A bounded pulse avoids stuck vibration if the release packet is lost.
+		val duration = 300L
+		val input = viewModel.input.activeControllerId?.let { InputDevice.getDevice(it) }
+		if(input != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S)
+		{
+			val manager = input.vibratorManager
+			val ids = manager.vibratorIds.sorted()
+			if(ids.size >= 2)
+			{
+				val parallel = CombinedVibration.startParallel()
+				// Android exposes vibrator IDs, not physical low/high motor labels.
+				// Map the first two independently; verify orientation on hardware.
+				if(left > 0) parallel.addVibrator(ids[0], VibrationEffect.createOneShot(duration, left))
+				if(right > 0) parallel.addVibrator(ids[1], VibrationEffect.createOneShot(duration, right))
+				manager.vibrate(parallel.combine())
+				controllerManager = manager
+				return
+			}
+		}
+		val vibrator = input?.vibrator?.takeIf { it.hasVibrator() }
+		if(vibrator != null)
+		{
+			controllerVibrator = vibrator
+			vibrator.vibrate(VibrationEffect.createOneShot(duration, if(vibrator.hasAmplitudeControl()) amplitude else VibrationEffect.DEFAULT_AMPLITUDE))
+		}
+		else
+		{
+			val fallback = getSystemService(VIBRATOR_SERVICE) as Vibrator
+			if(fallback.hasVibrator())
+			{
+				deviceVibrator = fallback
+				fallback.vibrate(VibrationEffect.createOneShot(duration, if(fallback.hasAmplitudeControl()) amplitude else VibrationEffect.DEFAULT_AMPLITUDE))
+			}
 		}
 	}
 
 	private val controlsDisposable = CompositeDisposable()
+	private val boundControlFragments = mutableSetOf<Fragment>()
 
 	override fun onAttachFragment(fragment: Fragment)
 	{
 		super.onAttachFragment(fragment)
-		if(fragment is TouchControlsFragment)
+		bindTouchControls(fragment)
+	}
+
+	private fun bindTouchControls(fragment: Fragment)
+	{
+		// Restored fragments may attach inside super.onCreate, before the
+		// ViewModel exists. Bind them once when the Activity is ready.
+		if(::viewModel.isInitialized && fragment is TouchControlsFragment && boundControlFragments.add(fragment))
 		{
 			fragment.controllerState
 				.subscribe { viewModel.input.touchControllerState = it }
@@ -134,19 +280,33 @@ class StreamActivity : AppCompatActivity(), View.OnSystemUiVisibilityChangeListe
 	override fun onResume()
 	{
 		super.onResume()
+		if(!::viewModel.isInitialized) return
+		resumed = true
+		if(viewModel.preferences.statsOverlayEnabled) statsHandler.post(statsTick)
 		hideSystemUI()
 		viewModel.session.resume()
 	}
 
 	override fun onPause()
 	{
+		resumed = false
+		statsHandler.removeCallbacks(statsTick)
+		stopRumble()
+		if(::binding.isInitialized) resetStats()
+		if(::viewModel.isInitialized) viewModel.session.pause()
 		super.onPause()
-		viewModel.session.pause()
 	}
 
 	override fun onDestroy()
 	{
-		viewModel.session.detachFromSurfaceView(binding.surfaceView)
+		statsHandler.removeCallbacksAndMessages(null)
+		uiVisibilityHandler.removeCallbacksAndMessages(null)
+		stopRumble()
+		if(::viewModel.isInitialized)
+		{
+			viewModel.input.activeControllerChangedCallback = null
+			viewModel.session.detachFromSurfaceView(binding.surfaceView)
+		}
 		controlsDisposable.dispose()
 		super.onDestroy()
 	}
@@ -199,8 +359,10 @@ class StreamActivity : AppCompatActivity(), View.OnSystemUiVisibilityChangeListe
 	override fun onWindowFocusChanged(hasFocus: Boolean)
 	{
 		super.onWindowFocusChanged(hasFocus)
-		if(hasFocus)
+		if(hasFocus && ::binding.isInitialized)
 			hideSystemUI()
+		else if(::viewModel.isInitialized)
+			viewModel.input.clearPhysicalState()
 	}
 
 	private fun hideSystemUI()
@@ -224,6 +386,11 @@ class StreamActivity : AppCompatActivity(), View.OnSystemUiVisibilityChangeListe
 
 	private fun stateChanged(state: StreamState)
 	{
+		if(state != StreamStateConnected)
+		{
+			stopRumble()
+			resetStats()
+		}
 		binding.progressBar.visibility = if(state == StreamStateConnecting) View.VISIBLE else View.GONE
 
 		when(state)
@@ -253,6 +420,7 @@ class StreamActivity : AppCompatActivity(), View.OnSystemUiVisibilityChangeListe
 							}
 							.create()
 						dialogContents = StreamQuitDialog
+						this.dialog = dialog
 						dialog.show()
 					}
 					else
@@ -274,6 +442,7 @@ class StreamActivity : AppCompatActivity(), View.OnSystemUiVisibilityChangeListe
 						.setNegativeButton(R.string.action_quit_session) { _, _ -> }
 						.create()
 					dialogContents = CreateErrorDialog
+					this.dialog = dialog
 					dialog.show()
 				}
 			}
@@ -308,6 +477,7 @@ class StreamActivity : AppCompatActivity(), View.OnSystemUiVisibilityChangeListe
 						}
 						.create()
 					dialogContents = PinRequestDialog
+					this.dialog = dialog
 					dialog.show()
 				}
 			}
@@ -337,8 +507,8 @@ class StreamActivity : AppCompatActivity(), View.OnSystemUiVisibilityChangeListe
 
 	private fun adjustStreamViewAspect() = adjustSurfaceViewAspect()
 
-	override fun dispatchKeyEvent(event: KeyEvent) = viewModel.input.dispatchKeyEvent(event) || super.dispatchKeyEvent(event)
-	override fun onGenericMotionEvent(event: MotionEvent) = viewModel.input.onGenericMotionEvent(event) || super.onGenericMotionEvent(event)
+	override fun dispatchKeyEvent(event: KeyEvent) = (::viewModel.isInitialized && dialog == null && viewModel.input.dispatchKeyEvent(event)) || super.dispatchKeyEvent(event)
+	override fun onGenericMotionEvent(event: MotionEvent) = (::viewModel.isInitialized && dialog == null && viewModel.input.onGenericMotionEvent(event)) || super.onGenericMotionEvent(event)
 }
 
 enum class TransformMode

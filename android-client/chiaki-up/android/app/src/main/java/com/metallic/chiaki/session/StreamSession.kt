@@ -34,6 +34,9 @@ class StreamSession(val connectInfo: ConnectInfo, val logManager: LogManager, va
 	private var desiredRunning = false
 	private var closed = false
 	private var startQueued = false
+	private var connectedOnce = false
+	private var automaticRetries = 0
+	private var statsInFlight = false
 
 	private val _state = MutableLiveData<StreamState>(StreamStateIdle)
 	val state: LiveData<StreamState> get() = _state
@@ -107,6 +110,8 @@ class StreamSession(val connectInfo: ConnectInfo, val logManager: LogManager, va
 		if(closed || desiredRunning)
 			return
 		desiredRunning = true
+		connectedOnce = false
+		automaticRetries = 0
 		_state.value = StreamStateConnecting
 		startWhenSurfaceReady()
 	}
@@ -179,6 +184,7 @@ class StreamSession(val connectInfo: ConnectInfo, val logManager: LogManager, va
 			when(event)
 			{
 				is ConnectedEvent -> {
+					connectedOnce = true
 					_state.value = StreamStateConnected
 					// Refresh state after connection establishment, including buttons
 					// pressed while the connection was being negotiated.
@@ -190,11 +196,30 @@ class StreamSession(val connectInfo: ConnectInfo, val logManager: LogManager, va
 					}
 				}
 				is QuitEvent -> {
-					_state.value = StreamStateQuit(event.reason, event.reasonString)
 					_rumbleState.value = RumbleEvent(0U, 0U)
-					worker.execute {
-						if(nativeGeneration == token)
-							stopNativeSession()
+					// Only reconnect after a known established stream disconnect, or a
+					// connection failure during that recovery. Never retry PIN/account/
+					// version rejection, console shutdown, or a generic unknown error.
+					val retryable = event.reason.value == 11 ||
+						(automaticRetries > 0 && event.reason.value in listOf(3, 8, 9))
+					if(connectedOnce && retryable && automaticRetries < 2 && surface?.isValid == true)
+					{
+						automaticRetries++
+						invalidateSession()
+						val retryGeneration = generation
+						_state.value = StreamStateConnecting
+						main.postDelayed({
+							if(!closed && desiredRunning && generation == retryGeneration)
+								startWhenSurfaceReady()
+						}, automaticRetries * 1000L)
+					}
+					else
+					{
+						_state.value = StreamStateQuit(event.reason, event.reasonString)
+						worker.execute {
+							if(nativeGeneration == token)
+								stopNativeSession()
+						}
 					}
 				}
 				is LoginPinRequestEvent -> _state.value = StreamStateLoginPinRequest(event.pinIncorrect)
@@ -261,6 +286,25 @@ class StreamSession(val connectInfo: ConnectInfo, val logManager: LogManager, va
 		surfaceView.holder.removeCallback(surfaceCallback)
 		attachedHolder = null
 		changeSurface(null)
+	}
+
+	// The UI may request a snapshot once per second. Keep at most one pending
+	// request so stats can never create a queue of stale input/teardown work.
+	fun requestStats(callback: (LongArray?) -> Unit)
+	{
+		if(closed || !desiredRunning || _state.value != StreamStateConnected || statsInFlight)
+			return
+		statsInFlight = true
+		val token = generation
+		worker.execute {
+			val snapshot = if(generation == token && nativeGeneration == token)
+				nativeSession?.stats() else null
+			main.post {
+				statsInFlight = false
+				if(!closed && generation == token)
+					callback(snapshot)
+			}
+		}
 	}
 
 	fun setLoginPin(pin: String)

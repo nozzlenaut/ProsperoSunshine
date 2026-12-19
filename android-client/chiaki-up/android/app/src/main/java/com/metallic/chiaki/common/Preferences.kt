@@ -80,7 +80,7 @@ class Preferences(context: Context)
 
 	val motionEnabledKey get() = resources.getString(R.string.preferences_motion_enabled_key)
 	var motionEnabled
-		get() = sharedPreferences.getBoolean(motionEnabledKey, true)
+		get() = sharedPreferences.getBoolean(motionEnabledKey, false)
 		set(value) { sharedPreferences.edit().putBoolean(motionEnabledKey, value).apply() }
 
 	val buttonHapticEnabledKey get() = resources.getString(R.string.preferences_button_haptic_enabled_key)
@@ -112,7 +112,7 @@ class Preferences(context: Context)
 		}  ?: fpsDefault
 		set(value) { sharedPreferences.edit().putString(fpsKey, value.value).apply() }
 
-	fun validateBitrate(bitrate: Int) = max(2000, min(50000, bitrate))
+	fun validateBitrate(bitrate: Int) = max(1000, min(50000, bitrate))
 	val bitrateKey get() = resources.getString(R.string.preferences_bitrate_key)
 	var bitrate
 		get() = sharedPreferences.getInt(bitrateKey, 0).let { if(it == 0) null else validateBitrate(it) }
@@ -136,4 +136,47 @@ class Preferences(context: Context)
 		else
 			it.copy(bitrate = bitrate)
 	}
+
+	data class ConsoleProfile(val resolution: Resolution, val fps: FPS, val codec: Codec, val bitrate: Int?)
+	private fun profileKey(host: RegisteredHost) = "console_stream_${host.serverMac}_"
+	fun consoleProfile(host: RegisteredHost): ConsoleProfile
+	{
+		val prefix = profileKey(host)
+		val resolution = Resolution.values().firstOrNull { it.value == sharedPreferences.getString(prefix + "resolution", null) } ?: this.resolution
+		val fps = FPS.values().firstOrNull { it.value == sharedPreferences.getString(prefix + "fps", null) } ?: this.fps
+		val codec = if(!host.target.isPS5) Codec.CODEC_H264 else
+			Codec.values().firstOrNull { it.value == sharedPreferences.getString(prefix + "codec", null) } ?: this.codec
+		val bitrate = if(sharedPreferences.contains(prefix + "bitrate"))
+			sharedPreferences.getInt(prefix + "bitrate", 0).takeIf { it > 0 }?.let(::validateBitrate)
+		else this.bitrate ?: if(!host.target.isPS5) minOf(5000, ConnectVideoProfile.preset(resolution.preset, fps.preset, codec.codec).bitrate) else null
+		return ConsoleProfile(resolution, fps, codec, bitrate)
+	}
+
+	fun saveConsoleProfile(host: RegisteredHost, profile: ConsoleProfile)
+	{
+		val prefix = profileKey(host)
+		sharedPreferences.edit().putString(prefix + "resolution", profile.resolution.value)
+			.putString(prefix + "fps", profile.fps.value)
+			.putString(prefix + "codec", if(host.target.isPS5) profile.codec.value else Codec.CODEC_H264.value)
+			.putInt(prefix + "bitrate", profile.bitrate?.let(::validateBitrate) ?: 0).apply()
+	}
+
+	fun resetConsoleProfile(host: RegisteredHost)
+	{
+		val prefix = profileKey(host)
+		sharedPreferences.edit().remove(prefix+"resolution").remove(prefix+"fps")
+			.remove(prefix+"codec").remove(prefix+"bitrate").apply()
+	}
+
+	fun videoProfileFor(host: RegisteredHost): ConnectVideoProfile
+	{
+		val preference = consoleProfile(host)
+		val base = ConnectVideoProfile.preset(preference.resolution.preset, preference.fps.preset, preference.codec.codec)
+		return base.copy(bitrate = preference.bitrate ?: base.bitrate)
+	}
+
+	var statsOverlayEnabled: Boolean
+		get() = sharedPreferences.getBoolean("stream_stats_overlay", false)
+		set(value) { sharedPreferences.edit().putBoolean("stream_stats_overlay", value).apply() }
+
 }

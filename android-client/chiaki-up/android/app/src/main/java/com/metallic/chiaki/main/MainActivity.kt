@@ -95,7 +95,7 @@ class MainActivity : AppCompatActivity()
 		viewModel = ViewModelProvider(this, viewModelFactory { MainViewModel(getDatabase(this), Preferences(this)) })
 			.get(MainViewModel::class.java)
 
-		val recyclerViewAdapter = DisplayHostRecyclerViewAdapter(this::hostTriggered, this::wakeupHost, this::editHost, this::deleteHost)
+		val recyclerViewAdapter = DisplayHostRecyclerViewAdapter(this::hostTriggered, this::wakeupHost, this::editHost, this::deleteHost, this::configureHostStream)
 		binding.hostsRecyclerView.adapter = recyclerViewAdapter
 		binding.hostsRecyclerView.layoutManager = LinearLayoutManager(this)
 		viewModel.displayHosts.observe(this, Observer {
@@ -210,7 +210,7 @@ class MainActivity : AppCompatActivity()
 		if(registeredHost != null)
 		{
 			fun connect() {
-				val connectInfo = ConnectInfo(host.isPS5, host.host, registeredHost.rpRegistKey, registeredHost.rpKey, Preferences(this).videoProfile)
+				val connectInfo = ConnectInfo(host.isPS5, host.host, registeredHost.rpRegistKey, registeredHost.rpKey, Preferences(this).videoProfileFor(registeredHost))
 				Intent(this, StreamActivity::class.java).let {
 					it.putExtra(StreamActivity.EXTRA_CONNECT_INFO, connectInfo)
 					startActivity(it)
@@ -239,11 +239,71 @@ class MainActivity : AppCompatActivity()
 			Intent(this, RegistActivity::class.java).let {
 				it.putExtra(RegistActivity.EXTRA_HOST, host.host)
 				it.putExtra(RegistActivity.EXTRA_BROADCAST, false)
+				it.putExtra(RegistActivity.EXTRA_PS5, host.isPS5)
 				if(host is ManualDisplayHost)
 					it.putExtra(RegistActivity.EXTRA_ASSIGN_MANUAL_HOST_ID, host.manualHost.id)
 				startActivity(it)
 			}
 		}
+	}
+
+	private fun configureHostStream(host: DisplayHost)
+	{
+		val registered = host.registeredHost ?: return
+		val preferences = Preferences(this)
+		val current = preferences.consoleProfile(registered)
+		val container = android.widget.LinearLayout(this).apply {
+			orientation = android.widget.LinearLayout.VERTICAL
+			setPadding(24.dp, 8.dp, 24.dp, 8.dp)
+		}
+		fun selector(label: String, entries: List<String>, selected: Int): android.widget.Spinner
+		{
+			container.addView(android.widget.TextView(this).apply { text = label })
+			val spinner = android.widget.Spinner(this)
+			spinner.adapter = android.widget.ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item, entries)
+			container.addView(spinner)
+			spinner.setSelection(selected.coerceAtLeast(0))
+			return spinner
+		}
+		val resolutions = Preferences.Resolution.values()
+		val rates = Preferences.FPS.values()
+		val codecs = if(registered.target.isPS5) Preferences.Codec.values().toList() else listOf(Preferences.Codec.CODEC_H264)
+		val resolution = selector(getString(R.string.preferences_resolution_title), resolutions.map { getString(it.title) }, resolutions.indexOf(current.resolution))
+		val fps = selector(getString(R.string.preferences_fps_title), rates.map { getString(it.title) }, rates.indexOf(current.fps))
+		val codec = selector(getString(R.string.preferences_codec_title), codecs.map { getString(it.title) }, codecs.indexOf(current.codec))
+		codec.isEnabled = registered.target.isPS5
+		container.addView(android.widget.TextView(this).apply { text = getString(R.string.console_bitrate_hint) })
+		val bitrate = android.widget.EditText(this).apply {
+			inputType = android.text.InputType.TYPE_CLASS_NUMBER
+			setSingleLine(true)
+			setText(current.bitrate?.toString() ?: "")
+			hint = getString(R.string.console_bitrate_auto)
+		}
+		container.addView(bitrate)
+		val scroll = android.widget.ScrollView(this).apply { addView(container) }
+		val dialog = MaterialAlertDialogBuilder(this)
+			.setTitle(R.string.console_stream_profile)
+			.setView(scroll)
+			.setNegativeButton(android.R.string.cancel, null)
+			.setNeutralButton(R.string.console_profile_reset) { _, _ -> preferences.resetConsoleProfile(registered) }
+			.setPositiveButton(android.R.string.ok, null)
+			.create()
+		dialog.setOnShowListener {
+			dialog.getButton(android.content.DialogInterface.BUTTON_POSITIVE).setOnClickListener {
+				val raw = bitrate.text.toString().trim()
+				val parsed = raw.toIntOrNull()
+				if(raw.isNotBlank() && (parsed == null || parsed !in 1000..50000))
+				{
+					bitrate.error = getString(R.string.console_bitrate_invalid)
+					return@setOnClickListener
+				}
+				preferences.saveConsoleProfile(registered, Preferences.ConsoleProfile(
+					resolutions[resolution.selectedItemPosition], rates[fps.selectedItemPosition],
+					codecs[codec.selectedItemPosition], parsed))
+				dialog.dismiss()
+			}
+		}
+		dialog.show()
 	}
 
 	private fun wakeupHost(host: DisplayHost)
