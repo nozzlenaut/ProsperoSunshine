@@ -20,6 +20,10 @@
 // Kept short enough not to outlast the client's own stream-start timeout; a single failed attempt still leaves the process
 // unquarantined, so the client's next reconnect also starts clean.
 #define PS_PBS_OPEN_DEADLINE_MS 6000u
+// A launch/display change can briefly starve the encoder. Give empty reads
+// time to recover, but do not retry a hard native error or an uncertain RPC.
+#define PS_PBS_PAUSE_MS 1000u
+#define PS_PBS_STALL_MS 8000u
 
 // PBS retains this FILE pointer until capture_end, including across warm reconnects.
 static FILE *session_log;
@@ -28,8 +32,13 @@ static void *handle;
 static void *audio_handle;
 static int began, initialized, started;
 static uint64_t last_frame_ms;
+static int capture_paused;
+static const char *read_failure = "";
+static int read_failure_code;
+static int audio_failed;
 static uint64_t packets;
 static uint64_t discontinuities;
+static uint64_t next_overrun_log_ms;
 static unsigned configured_bitrate_kbps;
 static int reused_capture;
 static uint64_t stats_since_ms, stats_bytes, stats_frames, stats_idrs;
@@ -40,7 +49,7 @@ static uint64_t stats_since_ms, stats_bytes, stats_frames, stats_idrs;
 // mid-stream (the daemon died under us), which forces the next open to tear down and cold-open instead of reusing.
 static int warm;
 static int capture_lost;
-static uint8_t warm_headers[256];
+static uint8_t warm_headers[8 + 128 + 128];  // maximum Annex B SPS + PPS
 static size_t warm_headers_len;
 
 static uint64_t milliseconds(void) {
@@ -68,6 +77,7 @@ static void mark(const char *what) {
 static int release_session(void) {
     int failed = 0;
     ps_pbs_audio_close();  // release the audio channel before the video session
+    audio_failed = 0;
     if (started) {
         mark("release: Stop");
         const int rc = pbs_ps4_stop(handle);
@@ -130,7 +140,7 @@ int ps_pbs_close(void) {
     capture_lost = 0;
     if (session_log) {
         fprintf(session_log, "session end: packets=%llu released=%s\n", (unsigned long long)packets,
-                failed ? "WITH ERRORS (next begin refused)" : "ok");
+                failed ? "WITH ERRORS (see release details)" : "ok");
         fclose(session_log);
         session_log = NULL;
     }
@@ -234,6 +244,10 @@ int ps_pbs_open(const char *log_path, unsigned bitrate_kbps, uint8_t *headers, s
         session_log = fopen(log_path, stat(log_path, &st) == 0 && st.st_size > 1024 * 1024 ? "w" : "a");
     }
     packets = discontinuities = 0;
+    next_overrun_log_ms = 0;
+    capture_paused = 0;
+    read_failure = "";
+    read_failure_code = 0;
     reused_capture = 0;
     stats_since_ms = stats_bytes = stats_frames = stats_idrs = 0;
     const uint32_t firmware_version = kernel_get_fw_version();
@@ -325,31 +339,57 @@ uint64_t ps_pbs_discontinuities(void) {
     return discontinuities;
 }
 
+int ps_pbs_capture_paused(void) { return capture_paused; }
+const char *ps_pbs_read_failure(void) { return read_failure; }
+int ps_pbs_read_failure_code(void) { return read_failure_code; }
+
+// Save the reason across close(), since CaptureSession closes before reporting
+// the failure to Sunshine. Never attempt to reuse a failed native capture.
+static int fail_read(const char *reason, int rc) {
+    read_failure = reason;
+    read_failure_code = rc;
+    note("%s rc=%08x\n", reason, rc);
+    capture_lost = 1;
+    return -1;
+}
+
 int ps_pbs_read(void *destination, size_t capacity) {
-    if (!started) return -1;
+    if (!started) return fail_read("ReadVideo without started capture", -1);
     // The pinned PBS exported reader still supplies native Avcap with its own
     // metadata scratch buffer when info is NULL. We do not consume that opaque
     // metadata, so skip copying it back from SceRemotePlay on every frame.
     // flags=1: the nonblocking ring read PBS uses; the native wait can't be cancelled.
-    const int rc = pbs_ps4_read(handle, destination, capacity < PS_PBS_READ_LIMIT ? capacity : PS_PBS_READ_LIMIT, NULL, 1);
+    const size_t read_capacity = capacity < PS_PBS_READ_LIMIT ? capacity : PS_PBS_READ_LIMIT;
+    const int rc = pbs_ps4_read(handle, destination, read_capacity, NULL, 1);
     if ((uint32_t)rc == PS_PBS_RING_OVERRUN) {
         // The reader resynchronized; notify the live queue so it discards
         // dependent frames until an IDR, even if read() hides this event.
         ++discontinuities;
-        ++stats_idrs;
-        note("%s at packet %d, requesting IDR\n", "Avcap ring overrun", (int)packets);
-        if (pbs_ps4_keyframe(handle) < 0) {
-            capture_lost = 1;  // the worker no longer answers: the warm daemon died, cold-open next time
-            return -1;
+        const uint64_t now = milliseconds();
+        if (now >= next_overrun_log_ms) {
+            note("%s at packet %d\n", "Avcap ring overrun", (int)packets);
+            next_overrun_log_ms = now + 1000;
         }
-        return 0;
-    }
-    if (rc < 0) {
-        note("%s rc=%08x\n", "ReadVideo failed", rc);
-        capture_lost = 1;  // the capture is gone; ps_pbs_close releases the daemon instead of holding it warm
-        return -1;
-    }
-    if (rc > 0) {
+        // Let the sender coalesce the IDR request. Repeated overruns must
+        // also obey the no-progress watchdog below.
+    } else if (rc < 0) {
+        return fail_read("ReadVideo failed", rc);
+    } else if ((size_t)rc > read_capacity) {
+        return fail_read("ReadVideo returned oversized frame", rc);
+    } else if (rc > 0) {
+        const uint64_t now = milliseconds();
+        const uint64_t gap = now - last_frame_ms;
+        if (capture_paused || gap >= PS_PBS_PAUSE_MS) {
+            // Treat any resumed frame as potentially dependent on lost data.
+            // The live queue waits for an IDR, rather than sending broken deltas.
+            ++discontinuities;
+            if (session_log) {
+                fprintf(session_log, "ReadVideo resumed after %llu ms; waiting for fresh IDR\n",
+                        (unsigned long long)gap);
+                fflush(session_log);
+            }
+        }
+        capture_paused = 0;
         if (session_log && (packets == 0 || packets == 59)) {
             fprintf(session_log, "packet[%llu] len=%d prefix=", (unsigned long long)packets, rc);
             for (int i = 0; i < 16 && i < rc; ++i) fprintf(session_log, "%02x", ((const uint8_t *)destination)[i]);
@@ -357,7 +397,7 @@ int ps_pbs_read(void *destination, size_t capacity) {
             fflush(session_log);
         }
         ++packets;
-        last_frame_ms = milliseconds();
+        last_frame_ms = now;
         // Measure actual H.264 output independently of the advertised bitrate.
         // This is encoder data before FEC, RTP and audio overhead.
         if (!stats_since_ms) stats_since_ms = last_frame_ms;
@@ -377,10 +417,12 @@ int ps_pbs_read(void *destination, size_t capacity) {
         }
         return rc;
     }
-    if (milliseconds() - last_frame_ms > 3000) {
-        note("%s after %d packets\n", "ReadVideo stalled for 3 s", (int)packets);
-        capture_lost = 1;  // the pipeline stopped delivering; release the daemon rather than hold a dead one warm
-        return -1;
+    const uint64_t gap = milliseconds() - last_frame_ms;
+    if (gap >= PS_PBS_STALL_MS)
+        return fail_read("ReadVideo stalled for 8 s", (int)gap);
+    if (!capture_paused && gap >= PS_PBS_PAUSE_MS) {
+        capture_paused = 1;
+        note("%s after %d packets\n", "ReadVideo paused; allowing display transition", (int)packets);
     }
     return 0;
 }
@@ -394,7 +436,7 @@ int ps_pbs_keyframe(void) {
 }
 
 int ps_pbs_audio_open(void) {
-    if (!started) return -1;
+    if (!started || audio_failed) return -1;
     if (audio_handle) {
         // Audio is held warm across reconnects (see ps_pbs_close): the channel from the previous stream is still open on
         // the held daemon, so reuse it without re-injecting OpenAudioEx/Start. The caller's audio bridge is still per-stream.
@@ -416,13 +458,26 @@ int ps_pbs_audio_open(void) {
     };
     const int rc = pbs_ps4_audio_open(&audio_handle, config, sizeof config);
     note("%s -> %08x\n", "audio open", rc);  // PBS logs the handle and the OpenAudioEx/Start return codes
-    return rc < 0 ? rc : 0;
+    if (rc < 0 || !audio_handle) {
+        audio_failed = 1;
+        return rc < 0 ? rc : -1;
+    }
+    return 0;
 }
 
 int ps_pbs_audio_read(void *destination, size_t capacity) {
-    if (!audio_handle) return -1;
+    if (!audio_handle || audio_failed) return -1;
     // Audio uses the same exported reader; it also needs no returned metadata.
-    return pbs_ps4_audio_read(audio_handle, destination, capacity, NULL);
+    const int rc = pbs_ps4_audio_read(audio_handle, destination, capacity, NULL);
+    if (rc < 0 || (size_t)rc > capacity || (rc % (2 * sizeof(float))) != 0) {
+        // A failed call may have left the shared RPC context uncertain. Do
+        // not hammer the worker or re-open audio on a warm reconnect. Leave
+        // teardown to the existing serialized release path.
+        audio_failed = 1;
+        note("%s rc=%08x\n", "ReadAudio failed or malformed; muted until cold start", rc);
+        return rc < 0 ? rc : -1;
+    }
+    return rc;
 }
 
 void ps_pbs_audio_close(void) {

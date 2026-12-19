@@ -24,13 +24,19 @@ int ps_pbs_open(const char *log_path, unsigned bitrate_kbps, uint8_t *headers, s
 unsigned ps_pbs_configured_bitrate(void);
 // True when this stream reopened a held encoder; queued video may be old.
 int ps_pbs_reused_capture(void);
-// Count of capture ring overruns since this client connected. The next delta
+// Count of capture ring overruns and resumed long pauses since this client connected. The next delta
 // may depend on missing data, so the live queue must wait for an IDR.
 uint64_t ps_pbs_discontinuities(void);
 
 // The next encoded frame (Annex B) into destination: its length, 0 when none is ready, negative when the capture is lost
-// (ReadVideo failed, or no frame for 3 s). A ring overrun asks for an IDR and returns 0.
+// (ReadVideo failed, or no frame for 8 s). A ring overrun signals a discontinuity and returns 0.
 int ps_pbs_read(void *destination, size_t capacity);
+// During a temporary no-frame gap, defer nonessential encoder calls.
+int ps_pbs_capture_paused(void);
+// Last read failure, retained across close for diagnostics. Code is the
+// original native result (or the measured gap for a stall).
+const char *ps_pbs_read_failure(void);
+int ps_pbs_read_failure_code(void);
 
 // Asks the encoder for an IDR. 0 or negative.
 int ps_pbs_keyframe(void);
@@ -55,3 +61,4 @@ void ps_pbs_audio_close(void);
 #ifdef __cplusplus
 }
 #endif
+

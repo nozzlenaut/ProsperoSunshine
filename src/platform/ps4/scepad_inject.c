@@ -3,6 +3,7 @@
  * client/gc_main.c, GPL-3.0-or-later). */
 #include "platform/ps4/scepad_inject.h"
 #include <string.h>
+#include <time.h>
 
 extern int32_t scePadInit(void);
 extern int32_t scePadVirtualDeviceInsertData(int32_t handle, const void *pad_data);
@@ -122,9 +123,19 @@ int ps_scepad_inject(int32_t handle, uint32_t buttons, uint8_t lx, uint8_t ly, u
     data.accel.z = a[2];
     data.connected = 1;
     // The PS4 treats an unchanged timestamp/counter as "no new data", so both advance each frame.
-    stamp += 33000u;  // ~one 60 Hz frame in microseconds
+    // Controller events are NOT fixed-rate video frames: 100 Hz gyro plus
+    // 100 Hz accel can inject 200 frames/s. Adding 33 ms each time made
+    // the virtual controller clock run several times faster than real time.
+    struct timespec now;
+    uint64_t us = stamp + 1;
+    if (clock_gettime(CLOCK_MONOTONIC, &now) == 0) {
+        const uint64_t measured = (uint64_t)now.tv_sec * 1000000u + (uint64_t)now.tv_nsec / 1000u;
+        if (measured > us) us = measured;
+    }
+    stamp = us;
     count += 1;
     data.timestamp = stamp;
     data.count = count;
     return scePadVirtualDeviceInsertData(handle, &data);
 }
+

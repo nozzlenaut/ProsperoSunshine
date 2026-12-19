@@ -10,12 +10,22 @@
 #include <fcntl.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 static FILE *report;
 static int report_fd = -1;
 static int video_handle, audio_handle;
 static int begins, ends, keyframes, overrun, frame_ready, audio_ready;
+static int video_error, audio_error, oversized, audio_reads, long_headers;
+// Linker wraps only calls made by the code under test; no real waits.
+static uint64_t fake_ms = 10000;
+int __wrap_clock_gettime(clockid_t clock, struct timespec *ts) {
+    assert(clock == CLOCK_MONOTONIC);
+    ts->tv_sec = fake_ms / 1000;
+    ts->tv_nsec = (fake_ms % 1000) * 1000000;
+    return 0;
+}
 
 static void report_write(void) {
     assert(report);
@@ -60,11 +70,14 @@ int pbs_ps4_stop(void *handle) { assert(handle == &video_handle); report_write()
 int pbs_ps4_close(void *handle) { assert(handle == &video_handle); report_write(); return 0; }
 int pbs_ps4_info(void *handle, unsigned type, void *out, size_t size) {
     assert(handle == &video_handle && size && (type == 1 || type == 2));
+    memset(out, 0, size);
     ((unsigned char *)out)[0] = type == 1 ? 0x67 : 0x68;
-    return 1;
+    return long_headers ? 128 : 1;
 }
 int pbs_ps4_read(void *handle, void *out, size_t size, void *info, int flags) {
     assert(handle == &video_handle && out && size && !info && flags == 1);
+    if (video_error) return video_error;
+    if (oversized) return (int)size + 1;
     if (overrun) {
         overrun = 0;
         return (int)0x80a70004u;
@@ -90,6 +103,8 @@ int pbs_ps4_audio_open(void **handle, const void *config, size_t size) {
 }
 int pbs_ps4_audio_read(void *handle, void *out, size_t size, void *info) {
     assert(handle == &audio_handle && out && size && !info);
+    ++audio_reads;
+    if (audio_error) return audio_error;
     if (audio_ready) {
         audio_ready = 0;
         assert(size >= 8);
@@ -108,7 +123,7 @@ int main(void) {
     char path[] = "/tmp/ps4-pbs-session-XXXXXX";
     const int tmp = mkstemp(path);
     assert(tmp >= 0 && close(tmp) == 0);
-    uint8_t headers[256], frame[32];
+    uint8_t headers[512], frame[32];
     assert(ps_pbs_open(path, 1000, headers, sizeof headers) == 10);
     assert(ps_pbs_configured_bitrate() == 1000 && !ps_pbs_reused_capture());
     assert(ps_pbs_audio_open() == 0);
@@ -119,7 +134,9 @@ int main(void) {
     const int held_fd = report_fd;
     overrun = 1;
     assert(ps_pbs_read(frame, sizeof frame) == 0);
-    assert(ps_pbs_discontinuities() == 1 && keyframes == 1);
+    // Overrun requests are coalesced by the live queue, not in the read loop.
+    assert(ps_pbs_discontinuities() == 1 && keyframes == 0);
+    assert(ps_pbs_keyframe() == 0 && keyframes == 1);
 
     // Disconnecting must not close the retained report or daemon.
     assert(ps_pbs_close() == 0);
@@ -142,6 +159,63 @@ int main(void) {
     assert(ps_pbs_close() == 0);
     ps_pbs_shutdown();
     assert(ends == 2);
+
+    // Largest legal parameter sets are cached, too.
+    long_headers = 1;
+    assert(ps_pbs_open(path, 3000, headers, sizeof headers) == 264);
+    assert(ps_pbs_close() == 0);
+    assert(ps_pbs_open(path, 3000, headers, sizeof headers) == 264);
+    assert(ps_pbs_reused_capture());
+    long_headers = 0;
+
+    // A temporary launch/display pause survives the old 3-second cutoff.
+    fake_ms += 1000;
+    assert(ps_pbs_read(frame, sizeof frame) == 0 && ps_pbs_capture_paused());
+    fake_ms += 3000;
+    assert(ps_pbs_read(frame, sizeof frame) == 0 && ps_pbs_capture_paused());
+    frame_ready = 1;
+    assert(ps_pbs_read(frame, sizeof frame) == 8 && !ps_pbs_capture_paused());
+    assert(ps_pbs_discontinuities() == 1);
+    // A positive read can also reveal a long gap even without empty reads.
+    fake_ms += 1100;
+    frame_ready = 1;
+    assert(ps_pbs_read(frame, sizeof frame) == 8 && ps_pbs_discontinuities() == 2);
+
+    // An audio read failure is latched until a cold start, while video
+    // can keep flowing. Even warm reuse won't send another native RPC.
+    assert(ps_pbs_audio_open() == 0);
+    audio_error = -123;
+    assert(ps_pbs_audio_read(frame, sizeof frame) == -123);
+    const int after_error = audio_reads;
+    assert(ps_pbs_audio_read(frame, sizeof frame) < 0 && audio_reads == after_error);
+    frame_ready = 1;
+    assert(ps_pbs_read(frame, sizeof frame) == 8);
+    assert(ps_pbs_close() == 0 && ps_pbs_open(path, 3000, headers, sizeof headers) == 264);
+    assert(ps_pbs_audio_open() < 0 && audio_reads == after_error);
+    audio_error = 0;
+
+    // A genuine native fault still ends the stream immediately. Preserve the
+    // original error even after the wrapper closes the session.
+    video_error = (int)0x80a70042u;
+    assert(ps_pbs_read(frame, sizeof frame) < 0);
+    assert(ps_pbs_read_failure_code() == video_error);
+    assert(ps_pbs_close() == 0);
+    assert(strcmp(ps_pbs_read_failure(), "ReadVideo failed") == 0);
+    video_error = 0;
+    assert(ps_pbs_open(path, 3000, headers, sizeof headers) == 10);
+    assert(!ps_pbs_reused_capture() && ps_pbs_audio_open() == 0);
+    // A stream that never progresses must still end, even with overruns.
+    fake_ms += 8000;
+    overrun = 1;
+    assert(ps_pbs_read(frame, sizeof frame) < 0);
+    assert(strcmp(ps_pbs_read_failure(), "ReadVideo stalled for 8 s") == 0);
+    assert(ps_pbs_close() == 0);
+    assert(ps_pbs_open(path, 3000, headers, sizeof headers) == 10);
+    oversized = 1;
+    assert(ps_pbs_read(frame, sizeof frame) < 0);
+    assert(strcmp(ps_pbs_read_failure(), "ReadVideo returned oversized frame") == 0);
+    assert(ps_pbs_close() == 0);
+    ps_pbs_shutdown();
     assert(unlink(path) == 0);
     puts("ps4_pbs_session_test: OK");
 }

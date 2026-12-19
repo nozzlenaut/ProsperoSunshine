@@ -144,6 +144,34 @@ IDR count and largest frame size every five seconds. These measure timing at
 the host's read boundary, not native encoder PTS, client rendering or network RTT.
 Use them together with Moonlight's performance overlay to isolate stutter.
 
+### Game-launch diagnostics
+
+If a game exits as Moonlight disconnects, first try launching that same game
+with the host fully stopped (disconnecting alone holds native capture warm).
+Then try launching the game before connecting Moonlight. A PS4 game launch
+failure is not necessarily a network issue: this host streams the console's
+screen and does not launch or close PS4 games itself.
+
+Short video pauses now have an eight-second no-progress limit. Once video
+resumes after a long pause, the live queue waits for a fresh IDR. Native read
+errors still stop the stream immediately, with the original error recorded
+in both logs. Repeated native audio read errors are avoided by falling
+back to silence until a cold capture starts.
+
+For isolation, create any of these empty files in `/data/prosperosunshine/`
+(over FTP, for example), then fully stop/restart the host:
+
+- `no_game_audio`: no native audio capture; Moonlight receives silence.
+- `no_pad_motion`: no motion-sensor requests/injection; buttons/sticks work.
+- `no_virtual_pad`: no virtual DualShock 4; use a physical PS4 controller.
+
+Test one at a time. Remove the file(s) and restart the host to restore the
+normal behavior. Restart is important because the native audio channel and
+virtual pad can otherwise be held from the previous session. These modes
+are diagnostic, not confirmed fixes for a native game-launch crash.
+After a reproducible crash, collect `pbs_capture.log`, `sunshine.log` and
+`host_diag.log` before repeating tests so the failure is not overwritten.
+
 ## Known limits
 
 - **The console's own Remote Play does not work while the host runs.** The host holds the SceRemotePlay service for

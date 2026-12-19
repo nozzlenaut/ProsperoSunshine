@@ -21,6 +21,7 @@
 #include <unistd.h>
 #include <algorithm>
 #include <cerrno>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -345,6 +346,9 @@ struct input_raw_t {
     std::mutex mutex;
     ps_pad *pad = nullptr;
     int pad_nr = -1;  // the Moonlight global index that owns the pad
+    bool input_disabled = false;
+    bool motion_disabled = false;
+    std::chrono::steady_clock::time_point next_inject_error{};
     // Motion: a client only sends the sensors the host asks for, so the owning session's control-stream queue is kept to
     // make that request, with the device-relative index the client echoes back in each motion packet. The latest sample
     // is stamped into every injected frame (the PS4 input path is scePadVirtualDeviceInsertData, not the /dev/hid block,
@@ -373,7 +377,7 @@ static void close_virtual_pad(ps_pad *pad) {
 // ignores it; a new or reconnected client must be asked anew, so this runs on every arrival and rebind. The caller holds
 // input_raw_t::mutex.
 static void request_motion(const input_raw_t &raw) {
-    if (!raw.feedback) return;
+    if (!raw.feedback || raw.motion_disabled || raw.input_disabled) return;
     for (const uint8_t type : {prospero::moonlight::motion_accel, prospero::moonlight::motion_gyro})
         raw.feedback->raise(gamepad_feedback_msg_t::make_motion_event_state(raw.client_index, type, 100));
 }
@@ -426,9 +430,17 @@ uint32_t to_ds4_buttons(uint32_t m) {
 // ioctl is rejected on PS4 (EIO); inject through libScePad, which works there, addressing the pad by the /dev/hid ADD
 // handle. Both gamepad_update (new buttons/sticks) and gamepad_motion (new sensors) call this, so motion reaches the game
 // even when no button or stick moves. The caller holds input_raw_t::mutex.
-static int inject_frame(const input_raw_t &raw) {
-    return ps_scepad_inject(static_cast<int32_t>(ps_pad_device_id(raw.pad)), raw.last.buttons, raw.last.lx, raw.last.ly,
-                            raw.last.rx, raw.last.ry, raw.last.l2, raw.last.r2, raw.gyro, raw.accel);
+static int inject_frame(input_raw_t &raw) {
+    const int rc = ps_scepad_inject(static_cast<int32_t>(ps_pad_device_id(raw.pad)), raw.last.buttons, raw.last.lx, raw.last.ly,
+                                   raw.last.rx, raw.last.ry, raw.last.l2, raw.last.r2, raw.gyro, raw.accel);
+    if (rc < 0) {
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= raw.next_inject_error) {
+            BOOST_LOG(warning) << "PS4 input: native controller insert failed, rc="sv << rc;
+            raw.next_inject_error = now + 5s;
+        }
+    }
+    return rc;
 }
 
 void gamepad_update(input_t &input, int nr, const gamepad_state_t &state) {
@@ -461,7 +473,9 @@ void gamepad_touch(input_t &, const gamepad_touch_t &) {}
 void gamepad_motion(input_t &input, const gamepad_motion_t &motion) {
     auto raw = static_cast<input_raw_t *>(input.get());
     std::lock_guard lock(raw->mutex);
-    if (!raw->pad || motion.id.globalIndex != raw->pad_nr) return;
+    if (!raw->pad || raw->motion_disabled || motion.id.globalIndex != raw->pad_nr) return;
+    // A malformed sensor frame must not pass NaN/Inf into native ScePad.
+    if (!std::isfinite(motion.x) || !std::isfinite(motion.y) || !std::isfinite(motion.z)) return;
     if (motion.motionType == prospero::moonlight::motion_accel) {
         raw->accel[0] = prospero::accel_to_g(motion.x);
         raw->accel[1] = prospero::accel_to_g(motion.y);
@@ -497,6 +511,23 @@ void pen_update(client_input_t *, const touch_port_t &, const pen_input_t &) {}
 int alloc_gamepad(input_t &input, const gamepad_id_t &id, const gamepad_arrival_t &, feedback_queue_t feedback) {
     auto raw = static_cast<input_raw_t *>(input.get());
     std::lock_guard lock(raw->mutex);
+    // Optional isolation modes for troubleshooting game launch failures. The
+    // normal default is unchanged; no native controller is created in the
+    // input-disabled mode, but the stream remains usable with a physical DS4.
+    std::error_code ec;
+    raw->input_disabled = std::filesystem::exists(appdata() / "no_virtual_pad", ec);
+    ec.clear();
+    raw->motion_disabled = std::filesystem::exists(appdata() / "no_pad_motion", ec);
+    if (raw->input_disabled) {
+        if (raw->pad) close_virtual_pad(raw->pad);
+        raw->pad = nullptr;
+        raw->pad_nr = -1;
+        raw->feedback.reset();
+        BOOST_LOG(info) << "PS4 diagnostics: virtual controller disabled"sv;
+        return 0;
+    }
+    if (raw->motion_disabled)
+        BOOST_LOG(info) << "PS4 diagnostics: virtual controller motion disabled"sv;
     // Keep the owning session's queue and the client-relative index so the motion request reaches this client.
     raw->feedback = std::move(feedback);
     raw->client_index = id.clientRelativeIndex;
@@ -532,6 +563,7 @@ int alloc_gamepad(input_t &input, const gamepad_id_t &id, const gamepad_arrival_
     const int init_rc = ps_scepad_init();  // libScePad for the inject path; on PS4 this does not hang
     raw->pad = pad;
     raw->pad_nr = id.globalIndex;
+    raw->next_inject_error = {};
     // A fresh pad starts level: no turn, gravity down, buttons/sticks neutral, until the client's first samples arrive.
     raw->gyro[0] = raw->gyro[1] = raw->gyro[2] = 0;
     raw->accel[0] = raw->accel[2] = 0;
@@ -550,6 +582,7 @@ int rebind_gamepad(input_t &input, const gamepad_id_t &id, feedback_queue_t feed
     BOOST_LOG(info) << "PS4 input: gamepad rebind, global="sv << id.globalIndex << " clientIdx="sv
                     << static_cast<int>(id.clientRelativeIndex)
                     << (raw->pad ? " (open pad nr="s + std::to_string(raw->pad_nr) + ")"s : " (no pad open)"s);
+    if (raw->input_disabled) return 0;
     // Single pad: if this is our controller's slot, keep it; otherwise there is nothing to rebind.
     if (!raw->pad || raw->pad_nr != id.globalIndex) return -1;
     // A rebind carries a fresh feedback queue; keep it and re-request motion for the reconnected client.
@@ -598,3 +631,4 @@ class client_session final : public client_input_t {};
 std::unique_ptr<client_input_t> allocate_client_input_context(input_t &) { return std::make_unique<client_session>(); }
 
 }  // namespace platf
+

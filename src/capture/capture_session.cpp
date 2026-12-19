@@ -20,7 +20,7 @@ int CaptureSession::start() {
     running_ = true;
     buffer_.resize(max_frame_bytes);
     const int size = backend_->headers(buffer_.data(), buffer_.size());
-    if (size <= 0) {
+    if (size <= 0 || static_cast<size_t>(size) > buffer_.size()) {
         stop();
         return size < 0 ? size : -1;
     }
@@ -44,6 +44,12 @@ CaptureStatus CaptureSession::read(EncodedFrame &frame, std::chrono::millisecond
             return rc == error_revoked ? CaptureStatus::revoked : CaptureStatus::error;
         }
         if (rc > 0) {
+            // Treat an invalid backend length as a stream error, rather than
+            // constructing an out-of-bounds span over the payload's memory.
+            if (static_cast<size_t>(rc) > buffer_.size()) {
+                stop();
+                return CaptureStatus::error;
+            }
             const std::span<const uint8_t> bytes(buffer_.data(), static_cast<size_t>(rc));
             frame.index = next_index_++;
             frame.read_time = std::chrono::steady_clock::now();
@@ -65,3 +71,4 @@ int CaptureSession::stop() {
 }
 
 }
+

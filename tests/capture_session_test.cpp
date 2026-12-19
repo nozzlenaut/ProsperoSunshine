@@ -19,20 +19,23 @@ struct Calls {
 // a vector holding one negative byte count is an error code.
 class FakeBackend final : public prospero::CaptureBackend {
 public:
-    FakeBackend(Calls &calls, int open_rc, std::deque<std::vector<int>> script)
-        : calls_(calls), open_rc_(open_rc), script_(std::move(script)) {}
+    FakeBackend(Calls &calls, int open_rc, std::deque<std::vector<int>> script, bool oversized_headers = false)
+        : calls_(calls), open_rc_(open_rc), script_(std::move(script)), oversized_headers_(oversized_headers) {}
     int open() override { ++calls_.opens; return open_rc_; }
-    int headers(void *destination, size_t) override {
+    int headers(void *destination, size_t capacity) override {
+        if (oversized_headers_) return static_cast<int>(capacity + 1);
         const uint8_t sps_pps[] = {0, 0, 0, 1, 0x67, 1, 0, 0, 0, 1, 0x68, 2};
         std::memcpy(destination, sps_pps, sizeof sps_pps);
         return sizeof sps_pps;
     }
-    int read(void *destination, size_t, uint8_t descriptor[0x88]) override {
+    int read(void *destination, size_t capacity, uint8_t descriptor[0x88]) override {
         descriptor[8] = 0x42;
         if (script_.empty()) return 0;
         auto next = std::move(script_.front());
         script_.pop_front();
         if (next.size() == 1 && next[0] < 0) return next[0];
+        // Simulate a backend reporting a length greater than the buffer.
+        if (next.size() == 1 && next[0] == 999) return static_cast<int>(capacity + 1);
         for (size_t i = 0; i < next.size(); ++i) static_cast<uint8_t *>(destination)[i] = static_cast<uint8_t>(next[i]);
         return static_cast<int>(next.size());
     }
@@ -42,6 +45,7 @@ private:
     Calls &calls_;
     int open_rc_;
     std::deque<std::vector<int>> script_;
+    bool oversized_headers_;
 };
 
 auto session(Calls &calls, int open_rc, std::deque<std::vector<int>> script) {
@@ -126,6 +130,19 @@ int main() {
         assert(s.read(f, 50ms) == CaptureStatus::frame && f.idr && f.bytes.size() == 12 + 6);
         assert(s.read(f, 50ms) == CaptureStatus::frame && !f.idr && f.bytes.size() == 6);
     }
+    {
+        Calls calls;
+        CaptureSession s(std::make_unique<FakeBackend>(calls, 0, std::deque<std::vector<int>>{}, true));
+        assert(s.start() == -1 && !s.running() && calls.closes == 1);
+    }
+    {
+        Calls calls;
+        auto s = session(calls, 0, {{999}});
+        assert(s.start() == 0);
+        EncodedFrame f;
+        assert(s.read(f, 50ms) == CaptureStatus::error && calls.closes == 1);
+    }
     std::cout << "PASS: capture session start/busy, SPS/PPS on IDR, timeout, stop token, revocation, single close, "
                  "frame numbers across reopen\n";
 }
+
