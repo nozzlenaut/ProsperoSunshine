@@ -22,4 +22,17 @@ find_library(ANDROID_LIB_ANDROID android)
 target_link_libraries(chiaki-jni "${ANDROID_LIB_LOG}" "${ANDROID_LIB_MEDIANDK}" "${ANDROID_LIB_ANDROID}")
 
 add_subdirectory(src/main/cpp/oboe)
+# The pinned Oboe version predates NDK r29's Clang. Replace deprecated -Ofast
+# with its equivalent flags and keep warnings visible (but not fatal) in Oboe.
+# Warnings in our own JNI and protocol code are unaffected.
+get_target_property(OBOE_OPTIONS oboe COMPILE_OPTIONS)
+if(OBOE_OPTIONS)
+    list(FIND OBOE_OPTIONS "-Ofast" OBOE_OFAST_INDEX)
+    if(NOT OBOE_OFAST_INDEX EQUAL -1)
+        list(REMOVE_ITEM OBOE_OPTIONS "-Ofast")
+        list(APPEND OBOE_OPTIONS "-O3" "-ffast-math")
+    endif()
+    list(REMOVE_ITEM OBOE_OPTIONS "-Werror")
+    set_target_properties(oboe PROPERTIES COMPILE_OPTIONS "${OBOE_OPTIONS}")
+endif()
 target_link_libraries(chiaki-jni oboe)
