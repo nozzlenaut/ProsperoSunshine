@@ -102,7 +102,28 @@ jobs:
           key: prospero-android-gradle13-kotlin2221-room272-v1
       - name: Build Android test APK (ARM64)
         working-directory: android-client/chiaki-up/android
-        run: ./gradlew --no-daemon --stacktrace :app:assembleDebug
+        shell: bash
+        run: |
+          set -o pipefail
+          ./gradlew --no-daemon --stacktrace :app:assembleDebug 2>&1 | tee "$RUNNER_TEMP/prospero-assemble.log"
+      - name: Save native build failure details
+        if: failure()
+        shell: bash
+        run: |
+          mkdir -p android-diagnostics
+          if [[ -f "$RUNNER_TEMP/prospero-assemble.log" ]]; then
+            grep -n -i -E 'error:|fatal error|undefined reference|failed|what went wrong' "$RUNNER_TEMP/prospero-assemble.log" | tail -n 200 > android-diagnostics/errors.txt || true
+            tail -n 300 "$RUNNER_TEMP/prospero-assemble.log" > android-diagnostics/tail.txt
+          else
+            echo 'No assembly log was produced.' > android-diagnostics/errors.txt
+          fi
+      - name: Upload native build failure details
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: prospero-android-build-error
+          path: android-diagnostics/
+          if-no-files-found: error
       - name: Verify and stage APK
         shell: bash
         run: |
