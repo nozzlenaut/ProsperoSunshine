@@ -36,6 +36,7 @@ static int capture_paused;
 static const char *read_failure = "";
 static int read_failure_code;
 static int audio_failed;
+static int last_release_failed;
 static uint64_t packets;
 static uint64_t discontinuities;
 static uint64_t next_overrun_log_ms;
@@ -75,8 +76,8 @@ static void mark(const char *what) {
 // Releases whatever an open set up (Stop, Close, Term, capture end), leaving the session log open so a retry can keep
 // writing to it. Returns 0, or negative if a release step failed.
 static int release_session(void) {
-    int failed = 0;
-    ps_pbs_audio_close();  // release the audio channel before the video session
+    int failed = last_release_failed;
+    if (ps_pbs_audio_close() < 0) failed = -1;  // release audio before video
     audio_failed = 0;
     if (started) {
         mark("release: Stop");
@@ -102,10 +103,15 @@ static int release_session(void) {
     if (began) {
         mark("release: capture_end");
         pbs_ps4_capture_end();
+        if (pbs_ps4_capture_cleanup_pending()) {
+            mark("release: native cleanup remains uncertain");
+            failed = -1;
+        }
         began = 0;
     }
     configured_bitrate_kbps = 0;
-    mark("release: done");
+    last_release_failed = failed;
+    mark(failed ? "release: incomplete" : "release: done");
     return failed;
 }
 
@@ -149,17 +155,19 @@ int ps_pbs_close(void) {
 
 // Full daemon release, called once on host shutdown (main_ps4.cpp) so the held warm capture is handed back to the system
 // (native Remote Play can run again, and the next host load starts clean). Safe to call with nothing open.
-void ps_pbs_shutdown(void) {
-    if (!began && !started && !handle && !initialized && !audio_handle && !warm && !session_log && !stream_active) return;
+int ps_pbs_shutdown(void) {
+    if (!began && !started && !handle && !initialized && !audio_handle && !warm && !session_log && !stream_active)
+        return last_release_failed;
     stream_active = 0;
-    release_session();  // Stop/Close/Term/capture end before closing its retained report
+    const int failed = release_session();  // Stop/Close/Term/capture end before closing its retained report
     warm = 0;
     capture_lost = 0;
     if (session_log) {
-        fprintf(session_log, "host shutdown: warm capture released\n");
+        fprintf(session_log, "host shutdown: native capture release %s\n", failed ? "INCOMPLETE" : "ok");
         fclose(session_log);
         session_log = NULL;
     }
+    return failed;
 }
 
 // One open attempt: begin -> Init -> request -> OpenVideoEx -> wait SPS/PPS -> Start. Returns the header length (>0) or a
@@ -297,13 +305,22 @@ int ps_pbs_open(const char *log_path, unsigned bitrate_kbps, uint8_t *headers, s
     }
     // Reconnect recovery for the cold path: SceRemotePlay may have been torn down and respawned since this process last
     // held it, leaving PBS quarantined with a control context pointing at a dead pid. pbs_ps4_capture_reset clears that
-    // sticky state so the attempt attaches to the current daemon as a freshly loaded host would (a no-op on a clean first
+    // sticky state only after clean teardown or a verified new daemon (a no-op on a clean first
     // open); the whole open is retried across the respawn window. Warm reuse above means this cold path now runs only for
     // the first stream of a process or after a lost capture, not on an ordinary reconnect.
     const uint64_t open_deadline = milliseconds() + PS_PBS_OPEN_DEADLINE_MS;
     int rc;
     for (unsigned attempt = 1;; ++attempt) {
-        pbs_ps4_capture_reset(session_log ? session_log : stderr);
+        // A failed teardown must not be hidden by wiping native ownership
+        // flags. PBS now checks for a clean release or a proven new daemon.
+        if (pbs_ps4_capture_reset(session_log ? session_log : stderr) < 0) {
+            last_release_failed = -1;
+            rc = -9;
+            if (milliseconds() >= open_deadline) break;
+            usleep(500000);
+            continue;  // observe again; no Init/Open/attach while refused
+        }
+        last_release_failed = 0;
         rc = open_sequence(bitrate_kbps, headers, capacity);
         if (rc > 0) {
             configured_bitrate_kbps = bitrate_kbps;
@@ -480,11 +497,16 @@ int ps_pbs_audio_read(void *destination, size_t capacity) {
     return rc;
 }
 
-void ps_pbs_audio_close(void) {
-    if (!audio_handle) return;
+int ps_pbs_audio_close(void) {
+    if (!audio_handle) return 0;
     mark("audio_close: Stop/Close");
-    pbs_ps4_audio_close(audio_handle);
-    mark("audio_close: done");
+    const int rc = pbs_ps4_audio_close(audio_handle);
+    note("%s -> %08x\n", "audio close", rc);
     audio_handle = NULL;
+    if (rc < 0) {
+        last_release_failed = -1;
+        mark("audio_close: failed");
+    }
+    return rc < 0 ? -1 : 0;
 }
 

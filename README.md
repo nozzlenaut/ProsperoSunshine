@@ -169,6 +169,12 @@ Test one at a time. Remove the file(s) and restart the host to restore the
 normal behavior. Restart is important because the native audio channel and
 virtual pad can otherwise be held from the previous session. These modes
 are diagnostic, not confirmed fixes for a native game-launch crash.
+The host now explicitly releases input/app resources before exit and reports
+an incomplete native release instead of claiming a clean shutdown. It allows
+up to 25 seconds for shutdown. An uncertain previous capture is not blindly
+reset unless PBS can verify that its native owner has been replaced. If the
+console displays a cleanup-incomplete warning, reboot before reloading the
+host; another payload load cannot safely reclaim an uncertain native owner.
 After a reproducible crash, collect `pbs_capture.log`, `sunshine.log` and
 `host_diag.log` before repeating tests so the failure is not overwritten.
 

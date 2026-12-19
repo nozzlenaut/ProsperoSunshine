@@ -57,8 +57,10 @@ const char *pbs_open_error(int rc) {
     case -6: return "OpenVideoEx failed (is Remote Play or another capture running?)";
     case -7: return "the encoder gave no SPS/PPS";
     case -8: return "Avcap Start failed";
+    case -9: return "native capture cleanup remains uncertain; stop the host and reboot before retrying";
     default: return "unknown error";
     }
 }
 
 }
+

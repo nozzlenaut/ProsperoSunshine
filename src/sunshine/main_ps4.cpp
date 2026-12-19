@@ -265,12 +265,14 @@ int main(int argc, char *argv[]) {
         while (!shutdown_event->view(5s)) {}
         BOOST_LOG(info) << "ProsperoSunshine host shutting down"sv;
         ps_diag_log("ProsperoSunshine: host stopping\n");
-        // A service thread that doesn't end would keep the ports, and the next host couldn't bind them: after 10 s the
-        // process ends anyway.
+        // Allow a bounded but more generous window for native Stop/Close,
+        // worker shutdown and input cleanup before the emergency exit.
+        // The updater's stop timeout is 40 s.
         std::thread([] {
-            std::this_thread::sleep_for(10s);
-            ps_diag_log("ProsperoSunshine: host did not stop within 10 s, exiting\n");
-            std::_Exit(0);
+            std::this_thread::sleep_for(25s);
+            ps_diag_log("ProsperoSunshine: host cleanup timed out after 25 s; emergency exit, reboot advised\n");
+            pbs_inject_emergency_detach();
+            std::_Exit(1);
         }).detach();
         pin_thread.request_stop();
         mdns_thread.request_stop();
@@ -278,10 +280,23 @@ int main(int argc, char *argv[]) {
     }
     task_pool.stop();
     task_pool.join();
-    // The stream is down (proc terminate above), so release the capture daemon we were holding warm across reconnects.
-    ps_pbs_shutdown();
-    ps_diag_log("ProsperoSunshine: host stopped\n");
-    // Returning from main doesn't end a payload on the PS4: the process stayed until the watchdog above ended it, 10 s
-    // later and next to the next host. The services are down and the logs written, so it ends here.
-    std::_Exit(0);
+    // _Exit bypasses destructors. Explicitly run Sunshine input and process
+    // deinitializers now that service threads and the task pool are stopped.
+    ps_diag_log("ProsperoSunshine: releasing input and app resources\n");
+    input_guard.reset();
+    proc_guard.reset();
+    // The stream is down, so release the native capture and worker held warm.
+    ps_diag_log("ProsperoSunshine: releasing native capture\n");
+    const int capture_rc = ps_pbs_shutdown();
+    platform_guard.reset();
+    if (capture_rc < 0) {
+        ps_diag_log("ProsperoSunshine: native capture cleanup INCOMPLETE; reboot advised before restarting\n");
+        BOOST_LOG(error) << "PS4 host: native capture cleanup incomplete; reboot before restarting the host"sv;
+        ps4_notify("ProsperoSunshine: capture cleanup incomplete. Reboot before retrying.");
+    } else {
+        ps_diag_log("ProsperoSunshine: host stopped cleanly\n");
+    }
+    // Returning from main does not end the payload reliably on PS4.
+    std::_Exit(capture_rc < 0 ? 1 : 0);
 }
+

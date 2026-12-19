@@ -18,6 +18,7 @@ static int report_fd = -1;
 static int video_handle, audio_handle;
 static int begins, ends, keyframes, overrun, frame_ready, audio_ready;
 static int video_error, audio_error, oversized, audio_reads, long_headers;
+static int reset_refused, cleanup_pending, audio_close_error;
 // Linker wraps only calls made by the code under test; no real waits.
 static uint64_t fake_ms = 10000;
 int __wrap_clock_gettime(clockid_t clock, struct timespec *ts) {
@@ -45,7 +46,15 @@ int pbs_ps4_make_video_request_at_bitrate(uint32_t *out, unsigned height,
     memset(out, 0, PBS_PS4_VIDEO_REQUEST_WORDS * sizeof(*out));
     return 0;
 }
-void pbs_ps4_capture_reset(FILE *log) { assert(log); }
+int pbs_ps4_capture_reset(FILE *log) {
+    assert(log);
+    if (reset_refused) {
+        fake_ms += 6000; // simulate timeout without sleeping in this regression
+        return -1;
+    }
+    return 0;
+}
+int pbs_ps4_capture_cleanup_pending(void) { return cleanup_pending; }
 int pbs_ps4_capture_begin(FILE *log) {
     ++begins;
     report = log;
@@ -116,7 +125,7 @@ int pbs_ps4_audio_read(void *handle, void *out, size_t size, void *info) {
 int pbs_ps4_audio_close(void *handle) {
     assert(handle == &audio_handle);
     report_write();
-    return 0;
+    return audio_close_error;
 }
 
 int main(void) {
@@ -215,7 +224,26 @@ int main(void) {
     assert(ps_pbs_read(frame, sizeof frame) < 0);
     assert(strcmp(ps_pbs_read_failure(), "ReadVideo returned oversized frame") == 0);
     assert(ps_pbs_close() == 0);
-    ps_pbs_shutdown();
+    assert(ps_pbs_shutdown() == 0);
+
+    // A cleanup error must be visible to the shutdown caller, including
+    // errors previously ignored by the wrapper's void audio close.
+    assert(ps_pbs_open(path, 3000, headers, sizeof headers) == 10);
+    assert(ps_pbs_audio_open() == 0);
+    audio_close_error = -7;
+    cleanup_pending = 1;
+    assert(ps_pbs_shutdown() < 0);
+    assert(ps_pbs_shutdown() < 0);  // preserve the failed release result
+    audio_close_error = 0;
+    const int prior_begins = begins;
+    reset_refused = 1;
+    assert(ps_pbs_open(path, 3000, headers, sizeof headers) == -9);
+    assert(begins == prior_begins);  // never call Init/Open on refusal
+    assert(ps_pbs_shutdown() < 0);
+    // A checked reset may succeed if a new native daemon is confirmed.
+    reset_refused = cleanup_pending = 0;
+    assert(ps_pbs_open(path, 3000, headers, sizeof headers) == 10);
+    assert(ps_pbs_shutdown() == 0);
     assert(unlink(path) == 0);
     puts("ps4_pbs_session_test: OK");
 }

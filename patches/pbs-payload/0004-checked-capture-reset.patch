@@ -1,0 +1,144 @@
+ProsperoSunshine PS4 port: refuse blind reset of uncertain live capture ownership.
+
+--- a/payload/src/platform/ps4/system/control.c
++++ b/payload/src/platform/ps4/system/control.c
+@@ -93,6 +93,21 @@
+    * if this process armed them. */
+ }
+ 
++/* Read-only proof that the capture owner has been replaced. A missing
++ * process/epoch is not proof of replacement: enumeration can fail. */
++int pbs_ps4_control_owner_replaced(FILE *log) {
++  if (remote_owner_pid <= 0 || !remote_owner_epoch) return 0;
++  const pid_t current_pid = pbs_find_pid("SceRemotePlay");
++  const uint64_t current_epoch = pbs_process_birth_epoch(current_pid);
++  if (current_pid <= 0 || !current_epoch) return 0;
++  if (current_pid == remote_owner_pid && current_epoch == remote_owner_epoch)
++    return 0;
++  fprintf(log, "RemotePlay owner replaced: old=(%d,%llu) current=(%d,%llu)\n",
++          (int)remote_owner_pid, (unsigned long long)remote_owner_epoch,
++          (int)current_pid, (unsigned long long)current_epoch);
++  return 1;
++}
++
+ int pbs_ps4_control_remote_init_pending(void) { return initialized; }
+ int pbs_ps4_control_remote_term_uncertain(void) { return remote_term_uncertain; }
+ int pbs_ps4_control_ownership_uncertain(void) {
+--- a/payload/src/platform/ps4/system/control.h
++++ b/payload/src/platform/ps4/system/control.h
+@@ -14,6 +14,8 @@
+  * (possibly respawned) daemon, as a freshly loaded host would. Call only
+  * after the previous session's teardown has been attempted. */
+ void pbs_ps4_control_reset(FILE *log);
++/* Read-only check: true only with a known different SceRemotePlay birth. */
++int pbs_ps4_control_owner_replaced(FILE *log);
+ /* Page-aligned scratch validated by the most recent control attach. The
+  * capture backend tries it first (if still safely below the new RSP) before
+  * searching for a fresh page. */
+--- a/payload/src/platform/ps4/capture/capture.c
++++ b/payload/src/platform/ps4/capture/capture.c
+@@ -203,9 +203,14 @@
+   /* Never leave the retained SceRemotePlay trace or the FW11 debug gates
+    * open after teardown, even when a quarantine path declined the global
+    * SetStaticInfo/Term release. */
+-  if (pbs_ps4_control_ctx()) pbs_ps4_control_ctx_release();
+-  if (pbs_ps4_control_gates_pending() && pbs_ps4_control_restore_gates(report))
++  if (pbs_ps4_control_ctx() && pbs_ps4_control_ctx_release()) {
++    teardown_quarantined = 1;
++    fprintf(report, "WARNING: final RemotePlay worker release failed\n");
++  }
++  if (pbs_ps4_control_gates_pending() && pbs_ps4_control_restore_gates(report)) {
++    teardown_quarantined = 1;
+     fprintf(report, "WARNING: final PS4 debug gate restore failed\n");
++  }
+ #else
+   if (library) {
+     int cleanup_rc = 0;
+@@ -227,32 +232,51 @@
+ #endif
+ }
+ 
+-/* ProsperoSunshine PS4 port: reconnect recovery. Clear the sticky
+- * process-global state that otherwise makes a host process that has streamed
+- * once refuse every later capture: teardown_quarantined and the
+- * control-layer ownership/uncertain flags. Between stream sessions
+- * SceRemotePlay is torn down and respawned, so the previous session's claims
+- * reference a dead process; dropping them lets the next pbs_ps4_capture_begin
+- * attach to the current daemon exactly as a freshly loaded host does. Call
+- * this before pbs_ps4_capture_begin, after the previous session's
+- * pbs_ps4_capture_end. It never issues a remote call, so it is safe even when
+- * the retained context points at a process that no longer exists. */
+-void pbs_ps4_capture_reset(FILE *log) {
++/* Surface incomplete native cleanup to the host, which previously reported
++ * success unconditionally after the void capture_end(). */
++int pbs_ps4_capture_cleanup_pending(void) {
++  int pending = teardown_quarantined || local_term_uncertain || configured ||
++                initialized || pbs_ps4_control_remote_init_pending() ||
++                pbs_ps4_control_gates_pending() ||
++                pbs_ps4_control_ownership_uncertain() ||
++                pbs_ps4_control_ctx() != NULL;
++#if PBS_PS4_REMOTE_AVCAP
++  pending |= pbs_ps4_remote_capture_active();
++#endif
++  return pending;
++}
++
++/* Reset only after confirmed clean teardown or a proven owner replacement.
++ * Never discard a live daemon's uncertain refcount/request state: doing so
++ * could acquire a second global capture reference and leave games unable
++ * to launch until the system is rebooted. No new native calls in refusal. */
++int pbs_ps4_capture_reset(FILE *log) {
+   report = log;
+ #if PBS_PS4_REMOTE_AVCAP
+-  if (pbs_ps4_remote_capture_active()) pbs_ps4_remote_capture_end();
++  if (pbs_ps4_remote_capture_active() || pbs_ps4_control_ctx()) {
++    fprintf(log, "PS4 capture reset refused: previous native context still retained\n");
++    return -1;
++  }
++#endif
++  if ((teardown_quarantined || local_term_uncertain || configured || initialized ||
++       pbs_ps4_control_remote_init_pending() || pbs_ps4_control_ownership_uncertain()) &&
++      !pbs_ps4_control_owner_replaced(log)) {
++    fprintf(log, "PS4 capture reset refused: previous ownership uncertain; no verified daemon replacement\n");
++    return -1;
++  }
++  /* Recover only this process's already tracked gates, using PBS's existing
++   * verified restoration procedure. Do not re-arm anything on failure. */
++  if (pbs_ps4_control_gates_pending() && pbs_ps4_control_restore_gates(log))
++    return -1;
++#if PBS_PS4_REMOTE_AVCAP
+   pbs_ps4_remote_reset();
+ #endif
+-  if (pbs_ps4_control_ctx()) pbs_ps4_control_ctx_release();
+   pbs_ps4_control_reset(log);
+-  if (log && (teardown_quarantined || local_term_uncertain || configured || initialized))
+-    fprintf(log,
+-            "PS4 capture reset: clearing quarantine=%d term_uncertain=%d configured=%d initialized=%d\n",
+-            teardown_quarantined, local_term_uncertain, configured, initialized);
+   teardown_quarantined = 0;
+   local_term_uncertain = 0;
+   configured = 0;
+   initialized = 0;
++  return 0;
+ }
+ 
+ int pbs_ps4_init(void) {
+--- a/payload/src/platform/ps4/capture/capture.h
++++ b/payload/src/platform/ps4/capture/capture.h
+@@ -5,11 +5,11 @@
+ 
+ int pbs_ps4_capture_begin(FILE *log);
+ void pbs_ps4_capture_end(void);
+-/* ProsperoSunshine PS4 port: clear sticky per-process quarantine/ownership
+- * state so a host that has already streamed can capture again after
+- * SceRemotePlay respawns (Moonlight disconnect/reconnect). Call before
+- * pbs_ps4_capture_begin, after the previous pbs_ps4_capture_end. */
+-void pbs_ps4_capture_reset(FILE *log);
++/* Return nonzero if native cleanup remains uncertain after capture_end. */
++int pbs_ps4_capture_cleanup_pending(void);
++/* Reset only on clean teardown or verified daemon replacement.
++ * Return negative without reattaching if previous ownership is uncertain. */
++int pbs_ps4_capture_reset(FILE *log);
+ int pbs_ps4_init(void);
+ int pbs_ps4_term(void);
+ int pbs_ps4_open(void **handle, const void *params);
