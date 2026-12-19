@@ -159,7 +159,21 @@ typedef struct android_chiaki_session_t
 	AndroidChiakiVideoDecoder video_decoder;
 	AndroidChiakiAudioDecoder audio_decoder;
 	void *audio_output;
+	atomic_uint_fast64_t seen, dropped, recovered, units_received, units_lost, width, height, measured_rtt_us, payload_bytes;
 } AndroidChiakiSession;
+
+static void android_chiaki_video_telemetry(const ChiakiVideoTelemetry *stats, void *user)
+{
+	AndroidChiakiSession *session = user;
+	atomic_store(&session->seen, stats->frames_seen);
+	atomic_store(&session->dropped, stats->frames_dropped);
+	atomic_store(&session->recovered, stats->frames_fec_recovered);
+	atomic_store(&session->units_received, stats->units_received);
+	atomic_store(&session->units_lost, stats->units_lost);
+	atomic_store(&session->width, stats->width);
+	atomic_store(&session->height, stats->height);
+	atomic_store(&session->payload_bytes, stats->payload_bytes);
+}
 
 static void android_chiaki_event_cb(ChiakiEvent *event, void *user)
 {
@@ -172,6 +186,8 @@ static void android_chiaki_event_cb(ChiakiEvent *event, void *user)
 	switch(event->type)
 	{
 		case CHIAKI_EVENT_CONNECTED:
+			if(session->session.rtt_measured)
+				atomic_store(&session->measured_rtt_us, session->session.rtt_us);
 			E->CallVoidMethod(env, session->java_session,
 							  session->java_session_event_connected_meth);
 			break;
@@ -280,6 +296,15 @@ JNIEXPORT void JNICALL JNI_FCN(sessionCreate)(JNIEnv *env, jobject obj, jobject 
 	}
 	memset(session, 0, sizeof(AndroidChiakiSession));
 	session->log = log;
+	atomic_init(&session->seen, 0);
+	atomic_init(&session->dropped, 0);
+	atomic_init(&session->recovered, 0);
+	atomic_init(&session->units_received, 0);
+	atomic_init(&session->units_lost, 0);
+	atomic_init(&session->width, 0);
+	atomic_init(&session->height, 0);
+	atomic_init(&session->measured_rtt_us, 0);
+	atomic_init(&session->payload_bytes, 0);
 	err = android_chiaki_video_decoder_init(&session->video_decoder, log, connect_info.video_profile.width, connect_info.video_profile.height,
 			connect_info.ps5 ? connect_info.video_profile.codec : CHIAKI_CODEC_H264);
 	if(err != CHIAKI_ERR_SUCCESS)
@@ -348,6 +373,7 @@ JNIEXPORT void JNICALL JNI_FCN(sessionCreate)(JNIEnv *env, jobject obj, jobject 
 
 	chiaki_session_set_event_cb(&session->session, android_chiaki_event_cb, session);
 	chiaki_session_set_video_sample_cb(&session->session, android_chiaki_video_decoder_video_sample, &session->video_decoder);
+	chiaki_session_set_video_telemetry_cb(&session->session, android_chiaki_video_telemetry, session);
 
 	ChiakiAudioSink audio_sink;
 	android_chiaki_audio_decoder_get_sink(&session->audio_decoder, &audio_sink);
@@ -404,10 +430,44 @@ JNIEXPORT jint JNICALL JNI_FCN(sessionJoin)(JNIEnv *env, jobject obj, jlong ptr)
 	return chiaki_session_join(&session->session);
 }
 
-JNIEXPORT jboolean JNICALL JNI_FCN(sessionSetSurface)(JNIEnv *env, jobject obj, jlong ptr, jobject surface)
+JNIEXPORT jboolean JNICALL JNI_FCN(sessionSetSurface)(JNIEnv *env, jobject obj, jlong ptr, jobject surface, jstring decoder_name)
 {
 	AndroidChiakiSession *session = (AndroidChiakiSession *)ptr;
-	return session && android_chiaki_video_decoder_set_surface(&session->video_decoder, env, surface) ? JNI_TRUE : JNI_FALSE;
+	if(!session)
+		return JNI_FALSE;
+	const char *name = decoder_name ? E->GetStringUTFChars(env, decoder_name, NULL) : NULL;
+	bool ok = android_chiaki_video_decoder_set_surface(&session->video_decoder, env, surface, name);
+	if(name)
+		E->ReleaseStringUTFChars(env, decoder_name, name);
+	return ok ? JNI_TRUE : JNI_FALSE;
+}
+
+// Cumulative counters scoped to this session. No access to the potentially
+// freed stream-connection receiver is needed here.
+JNIEXPORT jlongArray JNICALL JNI_FCN(sessionStats)(JNIEnv *env, jobject obj, jlong ptr)
+{
+	AndroidChiakiSession *session = (AndroidChiakiSession *)ptr;
+	if(!session)
+		return NULL;
+	AndroidChiakiVideoDecoder *video = &session->video_decoder;
+	AndroidChiakiAudioStats audio;
+	android_chiaki_audio_output_stats(session->audio_output, &audio);
+	jlong values[] = {
+		(jlong)atomic_load(&session->seen), (jlong)atomic_load(&session->dropped),
+		(jlong)atomic_load(&session->recovered), (jlong)atomic_load(&session->units_received),
+		(jlong)atomic_load(&session->units_lost), (jlong)atomic_load(&session->width),
+		(jlong)atomic_load(&session->height), (jlong)atomic_load(&session->measured_rtt_us),
+		(jlong)atomic_load(&video->output_frames), (jlong)atomic_load(&video->output_delay_us),
+		(jlong)atomic_load(&video->input_drops), (jlong)atomic_load(&video->input_wait_us),
+		(jlong)atomic_load(&video->input_attempts), (jlong)atomic_load(&video->low_latency_active),
+		(jlong)audio.underruns, (jlong)audio.overruns, (jlong)audio.trimmed_bytes,
+		(jlong)audio.buffered_us, (jlong)audio.route_errors, (jlong)atomic_load(&session->payload_bytes)
+	};
+	jsize count = sizeof(values) / sizeof(values[0]);
+	jlongArray result = E->NewLongArray(env, count);
+	if(result)
+		E->SetLongArrayRegion(env, result, 0, count, values);
+	return result;
 }
 
 JNIEXPORT void JNICALL JNI_FCN(sessionSetControllerState)(JNIEnv *env, jobject obj, jlong ptr, jobject controller_state_java)

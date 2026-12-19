@@ -199,6 +199,7 @@ typedef struct chiaki_session_t
 	uint32_t mtu_in;
 	uint32_t mtu_out;
 	uint64_t rtt_us;
+	bool rtt_measured; // Senkusha completed, not a fallback estimate
 	bool dontfrag;
 	ChiakiECDH ecdh;
 
@@ -209,6 +210,9 @@ typedef struct chiaki_session_t
 	void *event_cb_user;
 	ChiakiVideoSampleCallback video_sample_cb;
 	void *video_sample_cb_user;
+	// Optional read-only telemetry notification from the receiver thread.
+	ChiakiVideoTelemetryCallback video_telemetry_cb;
+	void *video_telemetry_cb_user;
 	ChiakiAudioSink audio_sink;
 	ChiakiAudioSink haptics_sink;
 
@@ -256,6 +260,12 @@ static inline void chiaki_session_set_video_sample_cb(ChiakiSession *session, Ch
 {
 	session->video_sample_cb = cb;
 	session->video_sample_cb_user = user;
+}
+
+static inline void chiaki_session_set_video_telemetry_cb(ChiakiSession *session, ChiakiVideoTelemetryCallback cb, void *user)
+{
+	session->video_telemetry_cb = cb;
+	session->video_telemetry_cb_user = user;
 }
 
 /**

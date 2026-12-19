@@ -3,6 +3,8 @@
 #include <munit.h>
 #include <chiaki/frameprocessor.h>
 #include <chiaki/video.h>
+#include <chiaki/videoreceiver.h>
+#include <chiaki/packetstats.h>
 #include "test_log.h"
 
 static MunitResult test_bounds(const MunitParameter params[], void *user)
@@ -110,9 +112,48 @@ static MunitResult test_fec_padding(const MunitParameter params[], void *user)
 	return MUNIT_OK;
 }
 
+static MunitResult test_random_access(const MunitParameter params[], void *user)
+{
+	uint8_t avc_idr[] = {0,0,0,1,0x65,0x55};
+	uint8_t avc_pred[] = {0,0,1,0x41,0x22};
+	uint8_t hevc_idr[] = {0,0,1,0x26,0x01,0xaa};
+	uint8_t hevc_pred[] = {0,0,0,1,0x02,0x01,0xbb};
+	uint8_t unknown[] = {0,0,0,3,0x41,0x22};
+	munit_assert_int(chiaki_video_random_access(avc_idr, sizeof(avc_idr), CHIAKI_CODEC_H264), ==, 1);
+	munit_assert_int(chiaki_video_random_access(avc_pred, sizeof(avc_pred), CHIAKI_CODEC_H264), ==, 0);
+	munit_assert_int(chiaki_video_random_access(hevc_idr, sizeof(hevc_idr), CHIAKI_CODEC_H265), ==, 1);
+	munit_assert_int(chiaki_video_random_access(hevc_pred, sizeof(hevc_pred), CHIAKI_CODEC_H265), ==, 0);
+	munit_assert_int(chiaki_video_random_access(unknown, sizeof(unknown), CHIAKI_CODEC_H264), ==, -1);
+	munit_assert_int(chiaki_video_random_access(avc_idr, 3, CHIAKI_CODEC_H264), ==, -1);
+	return MUNIT_OK;
+}
+
+static MunitResult test_sequence_stats(const MunitParameter params[], void *user)
+{
+	ChiakiPacketStats stats;
+	uint64_t received = 0, lost = 0;
+	munit_assert_int(chiaki_packet_stats_init(&stats), ==, CHIAKI_ERR_SUCCESS);
+	chiaki_packet_stats_push_seq(&stats, 65534);
+	chiaki_packet_stats_push_seq(&stats, 65535);
+	chiaki_packet_stats_push_seq(&stats, 0);
+	chiaki_packet_stats_push_seq(&stats, 2); // one missing sequence across wrap
+	chiaki_packet_stats_get(&stats, true, &received, &lost);
+	munit_assert_uint64(received, ==, 4);
+	munit_assert_uint64(lost, ==, 1);
+	chiaki_packet_stats_push_seq(&stats, 3);
+	chiaki_packet_stats_push_seq(&stats, 3);
+	chiaki_packet_stats_get(&stats, true, &received, &lost);
+	munit_assert_uint64(received, ==, 1);
+	munit_assert_uint64(lost, ==, 0); // duplicate must not fabricate losses
+	chiaki_packet_stats_fini(&stats);
+	return MUNIT_OK;
+}
+
 MunitTest tests_frameprocessor[] = {
 	{ "/bounds", test_bounds, NULL, NULL, MUNIT_TEST_OPTION_NONE, NULL },
 	{ "/late-and-missing", test_late_and_missing, NULL, NULL, MUNIT_TEST_OPTION_NONE, NULL },
 	{ "/fec-padding", test_fec_padding, NULL, NULL, MUNIT_TEST_OPTION_NONE, NULL },
+	{ "/random-access", test_random_access, NULL, NULL, MUNIT_TEST_OPTION_NONE, NULL },
+	{ "/sequence-stats", test_sequence_stats, NULL, NULL, MUNIT_TEST_OPTION_NONE, NULL },
 	{ NULL, NULL, NULL, NULL, MUNIT_TEST_OPTION_NONE, NULL }
 };

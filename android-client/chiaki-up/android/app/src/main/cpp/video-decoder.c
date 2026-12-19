@@ -6,8 +6,9 @@
 #include <media/NdkMediaFormat.h>
 #include <android/native_window_jni.h>
 #include <string.h>
+#include <chiaki/time.h>
 
-#define INPUT_BUFFER_TIMEOUT_US 10000
+#define INPUT_BUFFER_TIMEOUT_US 5000
 #define OUTPUT_BUFFER_TIMEOUT_US 10000
 
 static void *android_chiaki_video_decoder_output_thread_func(void *user);
@@ -18,6 +19,12 @@ ChiakiErrorCode android_chiaki_video_decoder_init(AndroidChiakiVideoDecoder *dec
 	decoder->codec = NULL;
 	decoder->window = NULL;
 	decoder->timestamp_cur = 0;
+	atomic_init(&decoder->output_frames, 0);
+	atomic_init(&decoder->output_delay_us, 0);
+	atomic_init(&decoder->input_drops, 0);
+	atomic_init(&decoder->input_wait_us, 0);
+	atomic_init(&decoder->input_attempts, 0);
+	atomic_init(&decoder->low_latency_active, false);
 	decoder->target_width = target_width;
 	decoder->target_height = target_height;
 	decoder->target_codec = codec;
@@ -68,7 +75,7 @@ void android_chiaki_video_decoder_fini(AndroidChiakiVideoDecoder *decoder)
 	chiaki_mutex_fini(&decoder->lifecycle_mutex);
 }
 
-bool android_chiaki_video_decoder_set_surface(AndroidChiakiVideoDecoder *decoder, JNIEnv *env, jobject surface)
+bool android_chiaki_video_decoder_set_surface(AndroidChiakiVideoDecoder *decoder, JNIEnv *env, jobject surface, const char *low_latency_decoder)
 {
 	bool success = false;
 	chiaki_mutex_lock(&decoder->lifecycle_mutex);
@@ -112,22 +119,53 @@ bool android_chiaki_video_decoder_set_surface(AndroidChiakiVideoDecoder *decoder
 	kill_decoder(decoder);
 
 	const char *mime = chiaki_codec_is_h265(decoder->target_codec) ? "video/hevc" : "video/avc";
-	AMediaCodec *codec = AMediaCodec_createDecoderByType(mime);
-	if(!codec)
-		goto error_window;
-	AMediaFormat *format = AMediaFormat_new();
-	if(!format)
-		goto error_codec;
-	AMediaFormat_setString(format, AMEDIAFORMAT_KEY_MIME, mime);
-	AMediaFormat_setInt32(format, AMEDIAFORMAT_KEY_WIDTH, decoder->target_width);
-	AMediaFormat_setInt32(format, AMEDIAFORMAT_KEY_HEIGHT, decoder->target_height);
-	media_status_t r = AMediaCodec_configure(codec, format, window, NULL, 0);
-	AMediaFormat_delete(format);
-	if(r != AMEDIA_OK || AMediaCodec_start(codec) != AMEDIA_OK)
+	AMediaCodec *codec = NULL;
+	bool low_latency = false;
+	// Java enumerates only hardware decoders that advertise low-latency capability
+	// for the requested size/rate. Fall back to the normal decoder if it rejects it.
+	for(unsigned int attempt = 0; attempt < (low_latency_decoder ? 3u : 2u); attempt++)
 	{
-		CHIAKI_LOGE(decoder->log, "Failed to configure or start video decoder");
-		goto error_codec;
+		low_latency = low_latency_decoder && attempt == 0;
+		codec = low_latency ? AMediaCodec_createCodecByName(low_latency_decoder) : AMediaCodec_createDecoderByType(mime);
+		if(!codec)
+			continue;
+		AMediaFormat *format = AMediaFormat_new();
+		if(!format)
+		{
+			AMediaCodec_delete(codec);
+			codec = NULL;
+			continue;
+		}
+		AMediaFormat_setString(format, AMEDIAFORMAT_KEY_MIME, mime);
+		AMediaFormat_setInt32(format, AMEDIAFORMAT_KEY_WIDTH, decoder->target_width);
+		AMediaFormat_setInt32(format, AMEDIAFORMAT_KEY_HEIGHT, decoder->target_height);
+		if(low_latency)
+			AMediaFormat_setInt32(format, "low-latency", 1);
+		// Ask for room for a complete compressed access unit. Some vendor codecs
+		// reject the hint, so the final generic attempt uses their default size.
+		if(attempt < (low_latency_decoder ? 2u : 1u))
+		{
+			int64_t pixels = (int64_t)decoder->target_width * decoder->target_height;
+			int64_t capacity = pixels > 2796202 ? 4194304 : pixels * 3 / 2;
+			if(capacity < 524288) capacity = 524288;
+			if(capacity > 4194304) capacity = 4194304;
+			AMediaFormat_setInt32(format, "max-input-size", (int32_t)capacity);
+		}
+		media_status_t r = AMediaCodec_configure(codec, format, window, NULL, 0);
+		AMediaFormat_delete(format);
+		if(r == AMEDIA_OK && AMediaCodec_start(codec) == AMEDIA_OK)
+			break;
+		CHIAKI_LOGW(decoder->log, "Video codec configuration/start rejected (low-latency=%d)", low_latency);
+		AMediaCodec_delete(codec);
+		codec = NULL;
 	}
+	if(!codec)
+	{
+		CHIAKI_LOGE(decoder->log, "Failed to initialize video decoder");
+		goto error_window;
+	}
+	atomic_store(&decoder->low_latency_active, low_latency);
+	CHIAKI_LOGI(decoder->log, "Video decoder started (low-latency=%d)", low_latency);
 
 	chiaki_mutex_lock(&decoder->codec_mutex);
 	decoder->codec = codec;
@@ -146,8 +184,6 @@ bool android_chiaki_video_decoder_set_surface(AndroidChiakiVideoDecoder *decoder
 		success = true;
 	goto done;
 
-error_codec:
-	AMediaCodec_delete(codec);
 error_window:
 	ANativeWindow_release(window);
 done:
@@ -163,32 +199,45 @@ bool android_chiaki_video_decoder_video_sample(uint8_t *buf, size_t buf_size, vo
 	if(!decoder->codec || decoder->shutdown_output || !buf || !buf_size)
 		goto done;
 
-	while(buf_size > 0)
+	// Submit each complete access unit atomically, rather than handing an
+	// unflagged fragment to the hardware decoder. A lost frame triggers recovery.
+	uint64_t started = chiaki_time_now_monotonic_us();
+	ssize_t index = AMediaCodec_dequeueInputBuffer(decoder->codec, INPUT_BUFFER_TIMEOUT_US);
+	atomic_fetch_add_explicit(&decoder->input_attempts, 1, memory_order_relaxed);
+	atomic_fetch_add_explicit(&decoder->input_wait_us, chiaki_time_now_monotonic_us() - started, memory_order_relaxed);
+	if(index < 0)
+		goto done;
+	size_t capacity = 0;
+	uint8_t *dst = AMediaCodec_getInputBuffer(decoder->codec, (size_t)index, &capacity);
+	if(!dst || !capacity)
 	{
-		ssize_t index = AMediaCodec_dequeueInputBuffer(decoder->codec, INPUT_BUFFER_TIMEOUT_US);
-		if(index < 0)
-			goto done;
-		size_t capacity = 0;
-		uint8_t *dst = AMediaCodec_getInputBuffer(decoder->codec, (size_t)index, &capacity);
-		if(!dst || !capacity)
-		{
+		decoder->shutdown_output = true;
+		goto done;
+	}
+	uint64_t timestamp = chiaki_time_now_monotonic_us();
+	if(timestamp <= decoder->timestamp_cur)
+		timestamp = decoder->timestamp_cur + 1;
+	decoder->timestamp_cur = timestamp;
+	if(buf_size > capacity)
+	{
+		// Return the unused input slot. Do not submit partial compressed data.
+		CHIAKI_LOGW(decoder->log, "Video sample exceeds decoder input capacity (%zu > %zu)", buf_size, capacity);
+		if(AMediaCodec_queueInputBuffer(decoder->codec, (size_t)index, 0, 0, timestamp, 0) != AMEDIA_OK)
 			decoder->shutdown_output = true;
-			goto done;
-		}
-		size_t count = buf_size > capacity ? capacity : buf_size;
-		memcpy(dst, buf, count);
-		media_status_t r = AMediaCodec_queueInputBuffer(decoder->codec, (size_t)index, 0, count, decoder->timestamp_cur++, 0);
-		if(r != AMEDIA_OK)
-		{
-			CHIAKI_LOGE(decoder->log, "Video input queue failed: %d", (int)r);
-			decoder->shutdown_output = true;
-			goto done;
-		}
-		buf += count;
-		buf_size -= count;
+		goto done;
+	}
+	memcpy(dst, buf, buf_size);
+	media_status_t r = AMediaCodec_queueInputBuffer(decoder->codec, (size_t)index, 0, buf_size, timestamp, 0);
+	if(r != AMEDIA_OK)
+	{
+		CHIAKI_LOGE(decoder->log, "Video input queue failed: %d", (int)r);
+		decoder->shutdown_output = true;
+		goto done;
 	}
 	success = true;
 done:
+	if(!success)
+		atomic_fetch_add_explicit(&decoder->input_drops, 1, memory_order_relaxed);
 	chiaki_mutex_unlock(&decoder->codec_mutex);
 	return success;
 }
@@ -210,7 +259,20 @@ static void *android_chiaki_video_decoder_output_thread_func(void *user)
 		ssize_t status = AMediaCodec_dequeueOutputBuffer(codec, &info, OUTPUT_BUFFER_TIMEOUT_US);
 		if(status >= 0)
 		{
-			AMediaCodec_releaseOutputBuffer(codec, (size_t)status, info.size > 0);
+			bool render = info.size > 0 && !(info.flags & AMEDIACODEC_BUFFER_FLAG_CODEC_CONFIG);
+			media_status_t release = AMediaCodec_releaseOutputBuffer(codec, (size_t)status, render);
+			if(release != AMEDIA_OK)
+			{
+				CHIAKI_LOGE(decoder->log, "Video output release failed: %d", (int)release);
+				break;
+			}
+			if(render)
+			{
+				uint64_t now = chiaki_time_now_monotonic_us();
+				atomic_fetch_add_explicit(&decoder->output_frames, 1, memory_order_relaxed);
+				if(info.presentationTimeUs > 0 && now >= (uint64_t)info.presentationTimeUs)
+					atomic_fetch_add_explicit(&decoder->output_delay_us, now - (uint64_t)info.presentationTimeUs, memory_order_relaxed);
+			}
 			if(info.flags & AMEDIACODEC_BUFFER_FLAG_END_OF_STREAM)
 				break;
 		}

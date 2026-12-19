@@ -15,6 +15,16 @@ void android_chiaki_audio_output_free(void *audio_output);
 void android_chiaki_audio_output_settings(uint32_t channels, uint32_t rate, void *audio_output);
 void android_chiaki_audio_output_frame(int16_t *buf, size_t samples_count, void *audio_output);
 
+typedef struct android_chiaki_audio_stats_t
+{
+	uint64_t underruns;
+	uint64_t overruns;
+	uint64_t trimmed_bytes;
+	uint64_t buffered_us;
+	uint64_t route_errors;
+} AndroidChiakiAudioStats;
+void android_chiaki_audio_output_stats(void *audio_output, AndroidChiakiAudioStats *stats);
+
 #ifdef __cplusplus
 }
 #endif

@@ -9,9 +9,15 @@
 
 #include <oboe/Oboe.h>
 #include <new>
+#include <atomic>
+#include <chiaki/time.h>
+#include <algorithm>
 
 #define BUFFER_CHUNK_SIZE 1024
-#define BUFFER_CHUNKS_COUNT 32
+// 16 KiB = ~85 ms at stereo 48 kHz/I16, rather than ~171 ms.
+#define BUFFER_CHUNKS_COUNT 16
+#define MAX_BACKLOG_US 60000
+#define TARGET_BACKLOG_US 40000
 
 using AudioBuffer = CircularBuffer<BUFFER_CHUNKS_COUNT, BUFFER_CHUNK_SIZE>;
 
@@ -35,6 +41,20 @@ struct AudioOutput
 	oboe::ManagedStream stream;
 	AudioOutputCallback stream_callback;
 	AudioBuffer buf;
+	std::atomic<uint64_t> bytes_written{0}, bytes_read{0};
+	std::atomic<uint64_t> underruns{0}, overruns{0}, trimmed_bytes{0}, route_errors{0};
+	std::atomic<uint64_t> bytes_per_second{0};
+	std::atomic<bool> reopen_requested{false};
+	uint32_t channels = 0, rate = 0;
+	unsigned int reopen_attempts = 0;
+	uint64_t next_reopen_us = 0;
+
+	uint64_t bufferedBytes() const
+	{
+		uint64_t written = bytes_written.load(std::memory_order_acquire);
+		uint64_t read = bytes_read.load(std::memory_order_acquire);
+		return written > read ? std::min<uint64_t>(written-read, BUFFER_CHUNKS_COUNT * BUFFER_CHUNK_SIZE) : 0;
+	}
 
 	AudioOutput() : stream_callback(this) {}
 };
@@ -63,13 +83,18 @@ extern "C" void android_chiaki_audio_output_free(void *audio_output)
 	delete ao;
 }
 
-extern "C" void android_chiaki_audio_output_settings(uint32_t channels, uint32_t rate, void *audio_output)
+// Only called on the audio producer (or during initial settings before that
+// producer starts). Stop the old stream before resetting the SPSC queues.
+static bool open_audio(AudioOutput *ao)
 {
-	if(!audio_output)
-		return;
-	auto ao = reinterpret_cast<AudioOutput *>(audio_output);
+	uint32_t channels = ao->channels, rate = ao->rate;
 	// The previous decoder worker has joined; close the previous stream first.
 	ao->stream = nullptr;
+	ao->buf.Flush();
+	ao->bytes_written.store(0);
+	ao->bytes_read.store(0);
+	ao->bytes_per_second.store((uint64_t)channels * rate * sizeof(int16_t));
+	ao->reopen_requested.store(false);
 
 	oboe::AudioStreamBuilder builder;
 	builder.setPerformanceMode(oboe::PerformanceMode::LowLatency)
@@ -90,7 +115,7 @@ extern "C" void android_chiaki_audio_output_settings(uint32_t channels, uint32_t
 	{
 		CHIAKI_LOGE(ao->log, "Failed to open Oboe stream: %s", oboe::convertToText(result));
 		ao->stream = nullptr;
-		return;
+		return false;
 	}
 
 	result = ao->stream->start();
@@ -98,6 +123,24 @@ extern "C" void android_chiaki_audio_output_settings(uint32_t channels, uint32_t
 	{
 		CHIAKI_LOGE(ao->log, "Failed to start Oboe stream: %s", oboe::convertToText(result));
 		ao->stream = nullptr;
+		return false;
+	}
+	return true;
+}
+
+extern "C" void android_chiaki_audio_output_settings(uint32_t channels, uint32_t rate, void *audio_output)
+{
+	if(!audio_output || !channels || !rate)
+		return;
+	auto ao = reinterpret_cast<AudioOutput *>(audio_output);
+	ao->channels = channels;
+	ao->rate = rate;
+	ao->reopen_attempts = 0;
+	ao->next_reopen_us = 0;
+	if(!open_audio(ao))
+	{
+		ao->reopen_requested.store(true);
+		ao->next_reopen_us = chiaki_time_now_monotonic_us() + 500000;
 	}
 }
 
@@ -106,13 +149,33 @@ extern "C" void android_chiaki_audio_output_frame(int16_t *buf, size_t samples_c
 	if(!audio_output || !buf || samples_count > SIZE_MAX / sizeof(int16_t))
 		return;
 	auto ao = reinterpret_cast<AudioOutput *>(audio_output);
+	if(ao->reopen_requested.load())
+	{
+		uint64_t now = chiaki_time_now_monotonic_us();
+		if(!ao->next_reopen_us)
+		{
+			ao->next_reopen_us = now + 500000;
+			return; // allow the error callback to finish before replacing its stream
+		}
+		if(ao->reopen_attempts >= 3 || now < ao->next_reopen_us)
+			return;
+		ao->reopen_attempts++;
+		ao->next_reopen_us = now + 1000000;
+		if(!open_audio(ao))
+		{
+			ao->reopen_requested.store(true);
+			return;
+		}
+		ao->next_reopen_us = 0;
+	}
 	if(!ao->stream)
 		return;
 
 	size_t buf_size = samples_count * sizeof(int16_t);
 	size_t pushed = ao->buf.Push(reinterpret_cast<uint8_t *>(buf), buf_size);
+	ao->bytes_written.fetch_add(pushed, std::memory_order_release);
 	if(pushed < buf_size)
-		CHIAKI_LOGW(ao->log, "Audio Output Buffer Overflow!");
+		ao->overruns.fetch_add(1, std::memory_order_relaxed);
 }
 
 oboe::DataCallbackResult AudioOutputCallback::onAudioReady(oboe::AudioStream *stream, void *audio_data, int32_t num_frames)
@@ -130,12 +193,34 @@ oboe::DataCallbackResult AudioOutputCallback::onAudioReady(oboe::AudioStream *st
 	size_t buf_size_requested = static_cast<size_t>(bytes_per_frame) * static_cast<size_t>(num_frames);
 	auto buf = reinterpret_cast<uint8_t *>(audio_data);
 
+	// Only the consumer discards old PCM. Keep sample/frame alignment and
+	// trim only when backlog is excessive; never grow latency without bound.
+	uint64_t bps = audio_output->bytes_per_second.load();
+	uint64_t buffered = audio_output->bufferedBytes();
+	if(bps && buffered * 1000000 > bps * MAX_BACKLOG_US)
+	{
+		size_t skip = (size_t)(buffered - bps * TARGET_BACKLOG_US / 1000000);
+		skip -= skip % (size_t)bytes_per_frame;
+		uint8_t discarded[BUFFER_CHUNK_SIZE];
+		while(skip)
+		{
+			size_t chunk = std::min(skip, sizeof(discarded));
+			chunk -= chunk % (size_t)bytes_per_frame;
+			if(!chunk) break;
+			size_t consumed = audio_output->buf.Pop(discarded, chunk);
+			audio_output->bytes_read.fetch_add(consumed, std::memory_order_release);
+			audio_output->trimmed_bytes.fetch_add(consumed, std::memory_order_relaxed);
+			if(consumed < chunk) break;
+			skip -= consumed;
+		}
+	}
 	size_t buf_size_delivered = audio_output->buf.Pop(buf, buf_size_requested);
+	audio_output->bytes_read.fetch_add(buf_size_delivered, std::memory_order_release);
 	//CHIAKI_LOGW(audio_output->log, "Delivered %llu", (unsigned long long)buf_size_delivered);
 
 	if(buf_size_delivered < buf_size_requested)
 	{
-		CHIAKI_LOGV(audio_output->log, "Audio Output Buffer Underflow!");
+		audio_output->underruns.fetch_add(1, std::memory_order_relaxed);
 		memset(buf + buf_size_delivered, 0, buf_size_requested - buf_size_delivered);
 	}
 
@@ -150,4 +235,22 @@ void AudioOutputCallback::onErrorBeforeClose(oboe::AudioStream *stream, oboe::Re
 void AudioOutputCallback::onErrorAfterClose(oboe::AudioStream *stream, oboe::Result error)
 {
 	CHIAKI_LOGE(audio_output->log, "Oboe reported error after close: %s", oboe::convertToText(error));
+	audio_output->route_errors.fetch_add(1, std::memory_order_relaxed);
+	// The decoder producer will perform a bounded reopen; never open/close a
+	// stream recursively on its audio/error callback thread.
+	audio_output->reopen_requested.store(true, std::memory_order_release);
+}
+
+
+extern "C" void android_chiaki_audio_output_stats(void *audio_output, AndroidChiakiAudioStats *stats)
+{
+	*stats = {};
+	if(!audio_output) return;
+	auto ao = reinterpret_cast<AudioOutput *>(audio_output);
+	stats->underruns = ao->underruns.load();
+	stats->overruns = ao->overruns.load();
+	stats->trimmed_bytes = ao->trimmed_bytes.load();
+	stats->route_errors = ao->route_errors.load();
+	uint64_t bps = ao->bytes_per_second.load();
+	stats->buffered_us = bps ? ao->bufferedBytes() * 1000000 / bps : 0;
 }

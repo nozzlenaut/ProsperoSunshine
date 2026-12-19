@@ -21,6 +21,8 @@ typedef struct chiaki_packet_stats_t
 	// For sequential packets, i.e. where packets are identified by a sequence number
 	ChiakiSeqNum16 seq_min; // sequence number that was max at the last reset
 	ChiakiSeqNum16 seq_max; // currently maximal sequence number
+	bool seq_initialized;
+	uint64_t seq_seen_window; // deduplicates recent sequence numbers, bit 0 = seq_max
 	uint64_t seq_received; // total received packets since the last reset
 } ChiakiPacketStats;
 

@@ -36,6 +36,9 @@ public:
   bool wasFull() const;
   bool isLockFree() const;
 
+  // Only call after producer and consumer have stopped.
+  void reset() { _head.store(0); _tail.store(0); }
+
 private:
   size_t increment(size_t idx) const; 
 

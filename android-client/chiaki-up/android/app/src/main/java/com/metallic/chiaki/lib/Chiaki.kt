@@ -1,6 +1,8 @@
 package com.gameblabla.chiaki.lib
 
 import android.os.Parcelable
+import android.media.MediaCodecList
+import android.media.MediaCodecInfo
 import android.util.Log
 import android.view.Surface
 import kotlinx.parcelize.Parcelize
@@ -90,7 +92,8 @@ private class ChiakiNative
 		@JvmStatic external fun sessionStart(ptr: Long): Int
 		@JvmStatic external fun sessionStop(ptr: Long): Int
 		@JvmStatic external fun sessionJoin(ptr: Long): Int
-		@JvmStatic external fun sessionSetSurface(ptr: Long, surface: Surface?): Boolean
+		@JvmStatic external fun sessionSetSurface(ptr: Long, surface: Surface?, lowLatencyDecoder: String?): Boolean
+		@JvmStatic external fun sessionStats(ptr: Long): LongArray?
 		@JvmStatic external fun sessionSetControllerState(ptr: Long, controllerState: ControllerState)
 		@JvmStatic external fun sessionSetLoginPin(ptr: Long, pin: String)
 		@JvmStatic external fun discoveryServiceCreate(result: CreateResult, options: DiscoveryServiceOptions, javaService: DiscoveryService)
@@ -320,7 +323,7 @@ data class RumbleEvent(val left: UByte, val right: UByte): Event()
 
 class CreateError(val errorCode: ErrorCode): Exception("Failed to create a native object: $errorCode")
 
-class Session(connectInfo: ConnectInfo, logFile: String?, logVerbose: Boolean)
+class Session(private val connectInfo: ConnectInfo, logFile: String?, logVerbose: Boolean)
 {
 	interface EventCallback
 	{
@@ -397,7 +400,26 @@ class Session(connectInfo: ConnectInfo, logFile: String?, logVerbose: Boolean)
 		event(RumbleEvent(left.toUByte(), right.toUByte()))
 	}
 
-	fun setSurface(surface: Surface?) = ChiakiNative.sessionSetSurface(nativePtr, surface)
+	private fun findLowLatencyDecoder(): String?
+	{
+		val profile = connectInfo.videoProfile
+		val mime = if(!connectInfo.ps5 || profile.codec == Codec.CODEC_H264) "video/avc" else "video/hevc"
+		return try {
+			MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos.firstOrNull { info ->
+				if(info.isEncoder || !info.isHardwareAccelerated) false
+				else try {
+					val caps = info.getCapabilitiesForType(mime)
+					caps.isFeatureSupported(MediaCodecInfo.CodecCapabilities.FEATURE_LowLatency) &&
+						caps.videoCapabilities?.areSizeAndRateSupported(profile.width, profile.height, profile.maxFPS.toDouble()) == true
+				} catch(e: IllegalArgumentException) { false }
+			}?.name
+		} catch(e: Exception) { null }
+	}
+
+	fun setSurface(surface: Surface?) =
+		ChiakiNative.sessionSetSurface(nativePtr, surface, if(surface != null) findLowLatencyDecoder() else null)
+
+	fun stats(): LongArray? = ChiakiNative.sessionStats(nativePtr)
 
 	fun setControllerState(controllerState: ControllerState)
 	{

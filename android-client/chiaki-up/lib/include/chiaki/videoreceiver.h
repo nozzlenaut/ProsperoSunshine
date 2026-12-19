@@ -15,6 +15,20 @@ extern "C" {
 
 #define CHIAKI_VIDEO_PROFILES_MAX 8
 
+typedef struct chiaki_video_telemetry_t
+{
+	uint64_t frames_seen;
+	uint64_t frames_dropped;
+	uint64_t frames_fec_recovered;
+	uint64_t units_received;
+	uint64_t units_lost;
+	uint64_t payload_bytes; // accepted video units including parity
+	unsigned int width;
+	unsigned int height;
+} ChiakiVideoTelemetry;
+
+typedef void (*ChiakiVideoTelemetryCallback)(const ChiakiVideoTelemetry *metrics, void *user);
+
 typedef struct chiaki_video_receiver_t
 {
 	struct chiaki_session_t *session;
@@ -28,6 +42,10 @@ typedef struct chiaki_video_receiver_t
 	int32_t frame_index_prev_complete; // last frame that has been completely decoded
 	ChiakiFrameProcessor frame_processor;
 	ChiakiPacketStats *packet_stats;
+	ChiakiVideoTelemetry telemetry;
+	bool waiting_for_keyframe;
+	uint64_t last_recovery_request_ms;
+	uint64_t recovery_started_ms;
 } ChiakiVideoReceiver;
 
 CHIAKI_EXPORT void chiaki_video_receiver_init(ChiakiVideoReceiver *video_receiver, struct chiaki_session_t *session, ChiakiPacketStats *packet_stats);
@@ -41,6 +59,10 @@ CHIAKI_EXPORT void chiaki_video_receiver_fini(ChiakiVideoReceiver *video_receive
  * @param profiles_count must be <= CHIAKI_VIDEO_PROFILES_MAX
  */
 CHIAKI_EXPORT void chiaki_video_receiver_stream_info(ChiakiVideoReceiver *video_receiver, ChiakiVideoProfile *profiles, size_t profiles_count);
+
+// Annex-B random-access inspection. Returns -1 for unknown framing, 0 for
+// recognizable non-random-access data, and 1 for a standalone random-access NAL.
+CHIAKI_EXPORT int chiaki_video_random_access(const uint8_t *data, size_t size, ChiakiCodec codec);
 
 CHIAKI_EXPORT void chiaki_video_receiver_av_packet(ChiakiVideoReceiver *video_receiver, ChiakiTakionAVPacket *packet);
 

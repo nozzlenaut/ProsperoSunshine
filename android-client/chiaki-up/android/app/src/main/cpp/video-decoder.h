@@ -4,6 +4,7 @@
 #define CHIAKI_JNI_VIDEO_DECODER_H
 
 #include <jni.h>
+#include <stdatomic.h>
 
 #include <chiaki/thread.h>
 #include <chiaki/log.h>
@@ -19,6 +20,12 @@ typedef struct android_chiaki_video_decoder_t
 	AMediaCodec *codec;
 	ANativeWindow *window;
 	uint64_t timestamp_cur;
+	atomic_uint_fast64_t output_frames;
+	atomic_uint_fast64_t output_delay_us;
+	atomic_uint_fast64_t input_drops;
+	atomic_uint_fast64_t input_wait_us;
+	atomic_uint_fast64_t input_attempts;
+	atomic_bool low_latency_active;
 	ChiakiThread output_thread;
 	bool output_thread_started;
 	bool shutdown_output;
@@ -29,7 +36,7 @@ typedef struct android_chiaki_video_decoder_t
 
 ChiakiErrorCode android_chiaki_video_decoder_init(AndroidChiakiVideoDecoder *decoder, ChiakiLog *log, int32_t target_width, int32_t target_height, ChiakiCodec codec);
 void android_chiaki_video_decoder_fini(AndroidChiakiVideoDecoder *decoder);
-bool android_chiaki_video_decoder_set_surface(AndroidChiakiVideoDecoder *decoder, JNIEnv *env, jobject surface);
+bool android_chiaki_video_decoder_set_surface(AndroidChiakiVideoDecoder *decoder, JNIEnv *env, jobject surface, const char *low_latency_decoder);
 bool android_chiaki_video_decoder_video_sample(uint8_t *buf, size_t buf_size, void *user);
 
 #endif

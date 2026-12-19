@@ -476,7 +476,10 @@ ctrl_failed:
 	chiaki_senkusha_fini(&senkusha);
 
 	if(err == CHIAKI_ERR_SUCCESS)
+	{
+		session->rtt_measured = true;
 		CHIAKI_LOGI(session->log, "Senkusha completed successfully");
+	}
 	else if(err == CHIAKI_ERR_CANCELED)
 		QUIT(quit_ctrl);
 	else
