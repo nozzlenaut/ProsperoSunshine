@@ -470,7 +470,6 @@ static void stream_connection_takion_data_handle_disconnect(ChiakiStreamConnecti
 	if(!r)
 	{
 		CHIAKI_LOGE(stream_connection->log, "StreamConnection failed to decode data protobuf");
-		chiaki_log_hexdump(stream_connection->log, CHIAKI_LOG_ERROR, buf, buf_size);
 		return;
 	}
 
@@ -493,12 +492,10 @@ static void stream_connection_takion_data_idle(ChiakiStreamConnection *stream_co
 	if(!r)
 	{
 		CHIAKI_LOGE(stream_connection->log, "StreamConnection failed to decode data protobuf");
-		chiaki_log_hexdump(stream_connection->log, CHIAKI_LOG_ERROR, buf, buf_size);
 		return;
 	}
 
 	CHIAKI_LOGV(stream_connection->log, "StreamConnection received data with msg.type == %d", msg.type);
-	chiaki_log_hexdump(stream_connection->log, CHIAKI_LOG_VERBOSE, buf, buf_size);
 
 	if(msg.type == tkproto_TakionMessage_PayloadType_DISCONNECT)
 		stream_connection_takion_data_handle_disconnect(stream_connection, buf, buf_size);
@@ -560,7 +557,6 @@ static void stream_connection_takion_data_expect_bang(ChiakiStreamConnection *st
 		}
 
 		CHIAKI_LOGE(stream_connection->log, "StreamConnection expected bang payload but received something else: %d", msg.type);
-		chiaki_log_hexdump(stream_connection->log, CHIAKI_LOG_VERBOSE, buf, buf_size);
 		return;
 	}
 
@@ -715,12 +711,10 @@ static void stream_connection_takion_data_expect_streaminfo(ChiakiStreamConnecti
 		}
 
 		CHIAKI_LOGE(stream_connection->log, "StreamConnection expected streaminfo payload but received something else");
-		chiaki_log_hexdump(stream_connection->log, CHIAKI_LOG_VERBOSE, buf, buf_size);
 		return;
 	}
 
 	CHIAKI_LOGD(stream_connection->log, "StreamConnection received audio header:");
-	chiaki_log_hexdump(stream_connection->log, CHIAKI_LOG_DEBUG, audio_header, audio_header_buf.size);
 
 	if(audio_header_buf.size != CHIAKI_AUDIO_HEADER_SIZE)
 	{

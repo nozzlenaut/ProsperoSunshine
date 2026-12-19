@@ -47,9 +47,9 @@ class LogManager(context: Context)
 	fun createNewFile(): LogFile
 	{
 		val currentFiles = files
-		if(currentFiles.size > keepLogFilesCount)
+		if(currentFiles.size >= keepLogFilesCount)
 		{
-			currentFiles.subList(keepLogFilesCount, currentFiles.size).forEach {
+			currentFiles.subList(keepLogFilesCount - 1, currentFiles.size).forEach {
 				it.file.delete()
 			}
 		}

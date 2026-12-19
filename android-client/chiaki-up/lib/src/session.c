@@ -725,7 +725,6 @@ static ChiakiErrorCode session_thread_request_session(ChiakiSession *session, Ch
 	}
 
 	CHIAKI_LOGI(session->log, "Sending session request");
-	chiaki_log_hexdump(session->log, CHIAKI_LOG_VERBOSE, (uint8_t *)buf, request_len);
 
 	int sent = send(session_sock, buf, (size_t)request_len, 0);
 	if(sent < 0)
@@ -759,7 +758,6 @@ static ChiakiErrorCode session_thread_request_session(ChiakiSession *session, Ch
 
 	ChiakiHttpResponse http_response;
 	CHIAKI_LOGV(session->log, "Session Response Header:");
-	chiaki_log_hexdump(session->log, CHIAKI_LOG_VERBOSE, (const uint8_t *)buf, header_size);
 	err = chiaki_http_response_parse(&http_response, buf, header_size);
 	if(err != CHIAKI_ERR_SUCCESS)
 	{

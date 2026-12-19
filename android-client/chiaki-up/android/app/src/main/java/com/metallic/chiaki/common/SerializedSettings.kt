@@ -3,12 +3,8 @@
 package com.gameblabla.chiaki.common
 
 import android.app.Activity
-import android.content.ClipData
-import android.content.Intent
 import android.net.Uri
 import android.util.Base64
-import android.util.Log
-import androidx.core.content.FileProvider
 import androidx.room.*
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.gameblabla.chiaki.R
@@ -24,10 +20,6 @@ import io.reactivex.rxkotlin.Singles
 import io.reactivex.rxkotlin.addTo
 import io.reactivex.schedulers.Schedulers
 import okio.Buffer
-import okio.Okio
-import okio.buffer
-import okio.source
-import java.io.File
 import java.io.IOException
 
 @JsonClass(generateAdapter = true)
@@ -128,112 +120,123 @@ fun exportAllSettings(db: AppDatabase) = SerializedSettings.fromDatabase(db)
 		buffer.readUtf8()
 	}
 
-fun exportAndShareAllSettings(activity: Activity): Disposable
+// Explicit document export avoids leaving a plaintext pairing-key file in our cache.
+fun exportSettingsToUri(activity: Activity, uri: Uri): Disposable
 {
-	val db = getDatabase(activity)
-	val dir = File(activity.cacheDir, "export_settings")
-	dir.mkdirs()
-	val file = File(dir, "chiaki-settings.json")
-	return exportAllSettings(db)
-		.map {
-			file.writeText(it, Charsets.UTF_8)
-			file
+	return exportAllSettings(getDatabase(activity))
+		.map { json ->
+			activity.contentResolver.openOutputStream(uri, "wt")?.use {
+				it.write(json.toByteArray(Charsets.UTF_8))
+			} ?: throw IOException("Unable to open selected document")
+			true
 		}
 		.observeOn(AndroidSchedulers.mainThread())
-		.subscribe { _ ->
-			val uri = FileProvider.getUriForFile(activity, fileProviderAuthority, file)
-			Intent(Intent.ACTION_SEND).also {
-				it.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-				it.type = "application/json"
-				it.putExtra(Intent.EXTRA_STREAM, uri)
-				it.clipData = ClipData.newRawUri("", uri)
-				activity.startActivity(Intent.createChooser(it, activity.getString(R.string.action_share_log)))
-			}
+		.subscribe({
+			if(!activity.isFinishing && !activity.isDestroyed)
+				android.widget.Toast.makeText(activity, R.string.settings_export_complete, android.widget.Toast.LENGTH_SHORT).show()
+		}, {
+			if(!activity.isFinishing && !activity.isDestroyed)
+				MaterialAlertDialogBuilder(activity).setMessage(R.string.settings_export_failed)
+					.setPositiveButton(android.R.string.ok, null).show()
+		})
+}
+
+private const val MAX_SETTINGS_BYTES = 1024 * 1024
+private const val MAX_HOSTS = 256
+
+private fun validateSettings(settings: SerializedSettings): SerializedSettings
+{
+	require(settings.registeredHosts.size <= MAX_HOSTS && settings.manualHosts.size <= MAX_HOSTS)
+	require(settings.registeredHosts.map { it.serverMac }.distinct().size == settings.registeredHosts.size)
+	require(settings.manualHosts.map { it.host }.distinct().size == settings.manualHosts.size)
+	for(host in settings.registeredHosts)
+	{
+		require(host.rpRegistKey.size == 16 && host.rpKey.size == 16)
+		require(host.serverMac.value != 0L && host.serverMac.value != 0xffffffffffffL)
+		require(listOf(host.apSsid, host.apBssid, host.apKey, host.apName, host.serverNickname)
+			.all { it == null || (it.length <= 256 && it.none(Char::isISOControl)) })
+	}
+	for(host in settings.manualHosts)
+		require(host.host.isNotBlank() && host.host.length <= 253 &&
+			host.host.none { it.isWhitespace() || it.isISOControl() || it == '/' || it == '@' })
+	return settings
+}
+
+private fun readSettings(activity: Activity, uri: Uri): SerializedSettings
+{
+	// Content providers are untrusted. Bound the read before parsing, and close on any error.
+	val buffer = Buffer()
+	activity.contentResolver.openInputStream(uri)?.use { input ->
+		val block = ByteArray(8192)
+		var count = 0
+		while(true)
+		{
+			val n = input.read(block)
+			if(n < 0) break
+			if(n == 0) throw IOException("Empty read")
+			count += n
+			if(count > MAX_SETTINGS_BYTES) throw IOException("Settings file too large")
+			buffer.write(block, 0, n)
 		}
+	} ?: throw IOException("Unable to open document")
+
+	val reader = JsonReader.of(buffer)
+	var format: String? = null
+	var version: Int? = null
+	var settingsValue: Any? = null
+	val seen = mutableSetOf<String>()
+	reader.beginObject()
+	while(reader.hasNext())
+	{
+		val name = reader.nextName()
+		require(seen.add(name))
+		when(name)
+		{
+			KEY_FORMAT -> format = reader.nextString()
+			KEY_VERSION -> version = reader.nextInt()
+			KEY_SETTINGS -> settingsValue = reader.readJsonValue()
+			else -> reader.skipValue()
+		}
+	}
+	reader.endObject()
+	require(reader.peek() == JsonReader.Token.END_DOCUMENT)
+	require(format == FORMAT && version == VERSION && settingsValue != null)
+	val settings = moshi().serializedSettingsAdapter().fromJsonValue(settingsValue)
+		?: throw JsonDataException("Missing settings")
+	return validateSettings(settings)
 }
 
 fun importSettingsFromUri(activity: Activity, uri: Uri, disposable: CompositeDisposable)
 {
-	fun loadFail(msg: String)
+	fun loadFail()
 	{
-		MaterialAlertDialogBuilder(activity)
-			.setMessage(activity.getString(R.string.alert_message_import_failed, msg))
-			.setPositiveButton(R.string.action_import_failed_ack) { _, _ -> }
-			.create()
-			.show()
+		// Do not display or log JSON parser errors (they can contain credential values).
+		if(!activity.isFinishing && !activity.isDestroyed)
+			MaterialAlertDialogBuilder(activity)
+				.setMessage(R.string.settings_import_invalid)
+				.setPositiveButton(android.R.string.ok, null).show()
 	}
 
-	try
-	{
-		val inputStream = activity.contentResolver.openInputStream(uri) ?: throw IOException()
-		val buffer = inputStream.source().buffer()
-		val reader = JsonReader.of(buffer)
-		val adapter = moshi().serializedSettingsAdapter()
-
-		var format: String? = null
-		var version: Int? = null
-		var settingsValue: Any? = null
-
-		reader.beginObject()
-		while(reader.hasNext())
-		{
-			when(reader.nextName())
-			{
-				KEY_FORMAT -> format = reader.nextString()
-				KEY_VERSION -> version = reader.nextInt()
-				KEY_SETTINGS -> settingsValue = reader.readJsonValue()
-			}
-		}
-		reader.endObject()
-
-		if(format == null || version == null || settingsValue == null)
-			throw IOException("Missing format, version or settings from JSON")
-		if(format != FORMAT)
-			throw IOException("Value of format is invalid")
-		if(version != VERSION) // Add migrations here when necessary
-			throw IOException("Value of version is invalid")
-
-		val settings = adapter.fromJsonValue(settingsValue) ?: throw JsonDataException("Failed to parse Settings JSON")
-		Log.i("SerializedSettings", "would import: $settings")
-
-		MaterialAlertDialogBuilder(activity)
-			.setMessage(activity.getString(R.string.alert_message_import,
-				settings.registeredHosts.let {
-					if(it.isEmpty())
-						"-"
-					else
-						it.joinToString(separator = "") { host -> "\n - ${host.serverNickname ?: "?"} / ${host.serverMac}" }
-				},
-				settings.manualHosts.let {
-					if(it.isEmpty())
-						"-"
-					else
-						it.joinToString(separator = "") { host -> "\n - ${host.host} / ${host.serverMac ?: "unregistered"}" }
-				}
-			))
-			.setTitle(R.string.alert_title_import)
-			.setNegativeButton(R.string.action_import_cancel) { _, _ ->  }
-			.setPositiveButton(R.string.action_import_import) { _, _ ->
-				getDatabase(activity).importDao()
-					.importCompletable(settings)
-					.subscribeOn(Schedulers.io())
-					.observeOn(AndroidSchedulers.mainThread())
-					.subscribe()
-					.addTo(disposable)
-			}
-			.create()
-			.show()
-	}
-	catch(e: IOException)
-	{
-		e.printStackTrace()
-		loadFail(e.message ?: "")
-	}
-	catch(e: JsonDataException)
-	{
-		e.printStackTrace()
-		loadFail(e.message ?: "")
-	}
+	Single.fromCallable { readSettings(activity, uri) }
+		.subscribeOn(Schedulers.io())
+		.observeOn(AndroidSchedulers.mainThread())
+		.subscribe({ settings ->
+			if(activity.isFinishing || activity.isDestroyed) return@subscribe
+			MaterialAlertDialogBuilder(activity)
+				.setTitle(R.string.alert_title_import)
+				.setMessage(activity.getString(R.string.settings_import_confirm,
+					settings.registeredHosts.size, settings.manualHosts.size))
+				.setNegativeButton(R.string.action_import_cancel, null)
+				.setPositiveButton(R.string.action_import_import) { _, _ ->
+					getDatabase(activity).importDao().importCompletable(settings)
+						.subscribeOn(Schedulers.io())
+						.observeOn(AndroidSchedulers.mainThread())
+						.subscribe({
+							if(!activity.isFinishing && !activity.isDestroyed)
+								android.widget.Toast.makeText(activity, R.string.settings_import_complete, android.widget.Toast.LENGTH_SHORT).show()
+						}, { loadFail() }).addTo(disposable)
+				}.show()
+		}, { loadFail() }).addTo(disposable)
 }
 
 @Dao
@@ -250,11 +253,18 @@ abstract class ImportDao
 	@Query("SELECT id, server_mac AS mac FROM registered_host WHERE server_mac IN (:macs)")
 	abstract fun registeredHostsByMac(macs: List<MacAddress>): List<IdWithMac>
 
+	@Query("SELECT host FROM manual_host")
+	abstract fun existingManualAddresses(): List<String>
+
 	@Transaction
 	fun import(settings: SerializedSettings)
 	{
+		// Merge only new hosts. Never replace a local identity or break manual-host foreign keys.
+		val importedMacs = settings.registeredHosts.map { it.serverMac }
+		val existingMacs = if(importedMacs.isEmpty()) emptySet() else
+			registeredHostsByMac(importedMacs).map { it.mac }.toSet()
 		insertRegisteredHosts(
-			settings.registeredHosts.map {
+			settings.registeredHosts.filter { it.serverMac !in existingMacs }.map {
 				RegisteredHost(
 					target = it.target,
 					apSsid = it.apSsid,
@@ -276,8 +286,9 @@ abstract class ImportDao
 			else
 				listOf()
 
+		val existingAddresses = existingManualAddresses().toSet()
 		insertManualHosts(
-			settings.manualHosts.map {
+			settings.manualHosts.filter { it.host !in existingAddresses }.map {
 				ManualHost(
 					host = it.host,
 					registeredHost = idMacs.firstOrNull { regHost -> regHost.mac == it.serverMac }?.id

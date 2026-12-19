@@ -153,4 +153,12 @@
     <string name="stream_display_stretch">Stretch video</string>
     <string name="action_connect_last">Connect last console</string>
     <string name="console_options">Console options</string>
+    <string name="settings_export_warning_title">Export private pairing keys?</string>
+    <string name="settings_export_warning">This file contains unencrypted console pairing keys and addresses. Save it only in a trusted location and never post it online. Stream quality preferences are not included.</string>
+    <string name="settings_export_complete">Pairings exported</string>
+    <string name="settings_export_failed">Export failed. The selected file may be incomplete.</string>
+    <string name="settings_import_invalid">Could not import pairings. Check that the file is a valid supported backup under 1 MiB.</string>
+    <string name="settings_import_confirm">Import pairing keys from this trusted file? %1$d registered consoles and %2$d manual addresses. Existing entries are preserved.</string>
+    <string name="settings_import_complete">Pairings imported</string>
+    <string name="settings_log_share_warning">Diagnostic logs can include console names, network addresses and activity. Review the file before sharing it publicly.</string>
 </resources>

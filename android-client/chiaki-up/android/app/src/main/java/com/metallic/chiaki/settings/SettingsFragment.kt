@@ -12,7 +12,8 @@ import androidx.lifecycle.ViewModelProvider
 import androidx.preference.*
 import com.gameblabla.chiaki.R
 import com.gameblabla.chiaki.common.Preferences
-import com.gameblabla.chiaki.common.exportAndShareAllSettings
+import com.gameblabla.chiaki.common.exportSettingsToUri
+import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.gameblabla.chiaki.common.ext.viewModelFactory
 import com.gameblabla.chiaki.common.getDatabase
 import com.gameblabla.chiaki.common.importSettingsFromUri
@@ -87,6 +88,7 @@ class SettingsFragment: PreferenceFragmentCompat(), TitleFragment
 	companion object
 	{
 		private const val PICK_SETTINGS_JSON_REQUEST = 1
+		private const val SAVE_SETTINGS_JSON_REQUEST = 2
 	}
 
 	private var disposable = CompositeDisposable()
@@ -170,8 +172,18 @@ class SettingsFragment: PreferenceFragmentCompat(), TitleFragment
 	private fun exportSettings()
 	{
 		val activity = activity ?: return
-		exportDisposable.clear()
-		exportAndShareAllSettings(activity).addTo(exportDisposable)
+		MaterialAlertDialogBuilder(activity)
+			.setTitle(R.string.settings_export_warning_title)
+			.setMessage(R.string.settings_export_warning)
+			.setNegativeButton(android.R.string.cancel, null)
+			.setPositiveButton(android.R.string.ok) { _, _ ->
+				val intent = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+					addCategory(Intent.CATEGORY_OPENABLE)
+					type = "application/json"
+					putExtra(Intent.EXTRA_TITLE, "prospero-remote-pairings.json")
+				}
+				startActivityForResult(intent, SAVE_SETTINGS_JSON_REQUEST)
+			}.show()
 	}
 
 	private fun importSettings()
@@ -185,7 +197,15 @@ class SettingsFragment: PreferenceFragmentCompat(), TitleFragment
 
 	override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?)
 	{
-		if(requestCode == PICK_SETTINGS_JSON_REQUEST && resultCode == Activity.RESULT_OK)
+		if(requestCode == SAVE_SETTINGS_JSON_REQUEST && resultCode == Activity.RESULT_OK)
+		{
+			val activity = activity ?: return
+			data?.data?.let {
+				exportDisposable.clear()
+				exportSettingsToUri(activity, it).addTo(exportDisposable)
+			}
+		}
+		else if(requestCode == PICK_SETTINGS_JSON_REQUEST && resultCode == Activity.RESULT_OK)
 		{
 			val activity = activity ?: return
 			data?.data?.also {

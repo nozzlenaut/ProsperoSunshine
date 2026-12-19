@@ -69,6 +69,16 @@ class SettingsLogsFragment: AppCompatDialogFragment(), TitleFragment
 	private fun shareLogFile(file: LogFile)
 	{
 		val activity = activity ?: return
+		com.google.android.material.dialog.MaterialAlertDialogBuilder(activity)
+			.setMessage(R.string.settings_log_share_warning)
+			.setNegativeButton(android.R.string.cancel, null)
+			.setPositiveButton(android.R.string.ok) { _, _ -> shareConfirmed(file) }.show()
+	}
+
+	private fun shareConfirmed(file: LogFile)
+	{
+		val activity = activity ?: return
+		if(!file.file.isFile) return
 		val uri = FileProvider.getUriForFile(activity, fileProviderAuthority, file.file)
 		Intent(Intent.ACTION_SEND).also {
 			it.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)

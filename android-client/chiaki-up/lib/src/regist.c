@@ -248,7 +248,6 @@ static void *regist_thread_func(void *user)
 	}
 
 	CHIAKI_LOGV(regist->log, "Regist formatted request header:");
-	chiaki_log_hexdump(regist->log, CHIAKI_LOG_VERBOSE, (uint8_t *)request_header, request_header_size);
 
 	struct addrinfo *addrinfos;
 	int r = getaddrinfo(regist->info.host, NULL, NULL, &addrinfos);
@@ -396,7 +395,6 @@ static ChiakiErrorCode regist_search(ChiakiRegist *regist, struct addrinfo *addr
 		}
 
 		CHIAKI_LOGV(regist->log, "Regist received packet: %d >= %d", n, res_size);
-		chiaki_log_hexdump(regist->log, CHIAKI_LOG_VERBOSE, buf, n);
 
 		if(n >= res_size && !memcmp(buf, res, res_size))
 		{
@@ -558,7 +556,6 @@ static ChiakiErrorCode regist_recv_response(ChiakiRegist *regist, ChiakiRegister
 	}
 
 	CHIAKI_LOGV(regist->log, "Regist response HTTP header:");
-	chiaki_log_hexdump(regist->log, CHIAKI_LOG_VERBOSE, buf, header_size);
 
 	ChiakiHttpResponse http_response;
 	err = chiaki_http_response_parse(&http_response, (char *)buf, header_size);
