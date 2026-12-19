@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: LicenseRef-AGPL-3.0-only-OpenSSL
 
 #include <chiaki/http.h>
+#include <chiaki/time.h>
+#include <limits.h>
 
 #include <stdbool.h>
 #include <string.h>
@@ -127,29 +129,31 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_http_response_parse(ChiakiHttpResponse *res
 
 CHIAKI_EXPORT ChiakiErrorCode chiaki_recv_http_header(int sock, char *buf, size_t buf_size, size_t *header_size, size_t *received_size, ChiakiStopPipe *stop_pipe, uint64_t timeout_ms)
 {
-	// 0 = ""
-	// 1 = "\r"
-	// 2 = "\r\n"
-	// 3 = "\r\n\r"
-	// 4 = "\r\n\r\n" (final)
 	int nl_state = 0;
 	static const int transitions_r[] = { 1, 1, 3, 1 };
 	static const int transitions_n[] = { 0, 2, 0, 4 };
-
+	uint64_t started = chiaki_time_now_monotonic_ms();
 	*received_size = 0;
-	while(true)
+	*header_size = 0;
+	while(*received_size < buf_size)
 	{
 		if(stop_pipe)
 		{
-			ChiakiErrorCode err = chiaki_stop_pipe_select_single(stop_pipe, sock, false, timeout_ms);
+			uint64_t elapsed = chiaki_time_now_monotonic_ms() - started;
+			if(timeout_ms != UINT64_MAX && elapsed >= timeout_ms)
+				return CHIAKI_ERR_TIMEOUT;
+			uint64_t remaining = timeout_ms == UINT64_MAX ? UINT64_MAX : timeout_ms - elapsed;
+			ChiakiErrorCode err = chiaki_stop_pipe_select_single(stop_pipe, sock, false, remaining);
 			if(err != CHIAKI_ERR_SUCCESS)
 				return err;
 		}
 
+		size_t available = buf_size - *received_size;
+		size_t offset = *received_size;
 		int received;
 		do
 		{
-			received = (int)recv(sock, buf, (int)buf_size, 0);
+			received = (int)recv(sock, buf + offset, (int)(available > INT_MAX ? INT_MAX : available), 0);
 #if _WIN32
 		} while(false);
 #else
@@ -157,35 +161,22 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_recv_http_header(int sock, char *buf, size_
 #endif
 		if(received <= 0)
 			return received == 0 ? CHIAKI_ERR_DISCONNECTED : CHIAKI_ERR_NETWORK;
-
-		*received_size += received;
-		for(; received > 0; buf++, received--)
+		*received_size += (size_t)received;
+		for(size_t i = offset; i < *received_size; i++)
 		{
-			switch(*buf)
+			switch(buf[i])
 			{
-				case '\r':
-					nl_state = transitions_r[nl_state];
-					break;
-				case '\n':
-					nl_state = transitions_n[nl_state];
-					break;
-				default:
-					nl_state = 0;
-					break;
+				case '\r': nl_state = transitions_r[nl_state]; break;
+				case '\n': nl_state = transitions_n[nl_state]; break;
+				default: nl_state = 0; break;
 			}
 			if(nl_state == 4)
 			{
-				received--;
-				break;
+				*header_size = i + 1;
+				return CHIAKI_ERR_SUCCESS;
 			}
 		}
-
-		if(nl_state == 4)
-		{
-			*header_size = *received_size - received;
-			break;
-		}
 	}
-
-	return CHIAKI_ERR_SUCCESS;
+	// Never read beyond the supplied buffer if a fragmented header is too long.
+	return CHIAKI_ERR_BUF_TOO_SMALL;
 }

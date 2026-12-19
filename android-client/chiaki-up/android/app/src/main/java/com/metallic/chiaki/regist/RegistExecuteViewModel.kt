@@ -11,6 +11,7 @@ import com.gameblabla.chiaki.common.MacAddress
 import com.gameblabla.chiaki.common.RegisteredHost
 import com.gameblabla.chiaki.common.ext.toLiveData
 import com.gameblabla.chiaki.lib.*
+import io.reactivex.Single
 import io.reactivex.android.schedulers.AndroidSchedulers
 import io.reactivex.disposables.CompositeDisposable
 import io.reactivex.rxkotlin.addTo
@@ -33,8 +34,11 @@ class RegistExecuteViewModel(val database: AppDatabase): ViewModel()
 
 	private val log = ChiakiRxLog(ChiakiLog.Level.ALL.value/* and ChiakiLog.Level.VERBOSE.value.inv()*/)
 	private var regist: Regist? = null
+	@Volatile private var cleared = false
 
 	val logText: LiveData<String> = log.logText.toLiveData()
+	@Volatile private var saveFailed = false
+	val failureHint: Int get() = if(saveFailed) com.gameblabla.chiaki.R.string.regist_failure_save else log.failureHint
 
 	private val disposable = CompositeDisposable()
 
@@ -42,6 +46,8 @@ class RegistExecuteViewModel(val database: AppDatabase): ViewModel()
 		private set
 
 	private var assignManualHostId: Long? = null
+	private var duplicateHostId: Long? = null
+	private var saving = false
 
 	fun start(info: RegistInfo, assignManualHostId: Long?)
 	{
@@ -49,9 +55,9 @@ class RegistExecuteViewModel(val database: AppDatabase): ViewModel()
 			return
 		try
 		{
-			regist = Regist(info, log.log, this::registEvent)
 			this.assignManualHostId = assignManualHostId
 			_state.value = State.RUNNING
+			regist = Regist(info, log.log, this::registEvent)
 		}
 		catch(error: CreateError)
 		{
@@ -67,6 +73,7 @@ class RegistExecuteViewModel(val database: AppDatabase): ViewModel()
 
 	private fun registEvent(event: RegistEvent)
 	{
+		if(cleared) return
 		when(event)
 		{
 			is RegistEventCanceled -> _state.postValue(State.STOPPED)
@@ -82,24 +89,32 @@ class RegistExecuteViewModel(val database: AppDatabase): ViewModel()
 			.subscribeOn(Schedulers.io())
 			.observeOn(AndroidSchedulers.mainThread())
 			.doOnSuccess {
+				duplicateHostId = it.id
 				_state.value = State.SUCCESSFUL_DUPLICATE
 			}
 			.doOnComplete {
 				saveHost()
 			}
-			.subscribe()
+			.subscribe({}, { saveFailed = true; _state.value = State.FAILED })
 			.addTo(disposable)
 	}
 
 	fun saveHost()
 	{
 		val host = host ?: return
+		if(saving || cleared) return
+		saving = true
+		_state.value = State.RUNNING
 		val assignManualHostId = assignManualHostId
 		val dao = database.registeredHostDao()
 		val manualHostDao = database.manualHostDao()
 		val registeredHost = RegisteredHost(host)
-		dao.deleteByMac(registeredHost.serverMac)
-			.andThen(dao.insert(registeredHost))
+		// Preserve the original row ID on re-pairing so manual hosts do not
+		// lose their foreign keys when credentials are updated.
+		val save = duplicateHostId?.let { id ->
+			dao.update(registeredHost.copy(id = id)).andThen(Single.just(id))
+		} ?: dao.insert(registeredHost)
+		save
 			.let {
 				if(assignManualHostId != null)
 					it.flatMapCompletable { registeredHostId ->
@@ -110,17 +125,28 @@ class RegistExecuteViewModel(val database: AppDatabase): ViewModel()
 			}
 			.subscribeOn(Schedulers.io())
 			.observeOn(AndroidSchedulers.mainThread())
-			.subscribe {
+			.subscribe({
+				saving = false
 				Log.i("RegistExecute", "Registered Host saved in db")
 				_state.value = State.SUCCESSFUL
-			}
+			}, {
+				saving = false
+				saveFailed = true
+				_state.value = State.FAILED
+			})
 			.addTo(disposable)
 	}
 
 	override fun onCleared()
 	{
-		super.onCleared()
-		regist?.dispose()
+		cleared = true
 		disposable.dispose()
+		val current = regist
+		regist = null
+		current?.let {
+			it.stop()
+			Thread({ it.dispose() }, "Chiaki registration cleanup").start()
+		}
+		super.onCleared()
 	}
 }

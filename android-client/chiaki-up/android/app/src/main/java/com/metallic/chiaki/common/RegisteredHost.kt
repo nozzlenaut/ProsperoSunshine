@@ -98,4 +98,7 @@ interface RegisteredHostDao
 
 	@Insert
 	fun insert(host: RegisteredHost): Single<Long>
+
+	@Update
+	fun update(host: RegisteredHost): Completable
 }

@@ -78,7 +78,7 @@
                     android:layout_height="wrap_content"
                     android:text="@string/regist_option_ps5"
                     android:layout_weight="1"
-                    android:checked="true"/>
+                    android:checked="false"/>
 
                 <com.google.android.material.radiobutton.MaterialRadioButton
                     android:id="@+id/ps4VersionGE8RadioButton"

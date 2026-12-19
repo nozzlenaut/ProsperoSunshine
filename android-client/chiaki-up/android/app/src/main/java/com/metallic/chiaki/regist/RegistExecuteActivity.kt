@@ -45,11 +45,11 @@ class RegistExecuteActivity: AppCompatActivity()
 		binding.logTextView.setHorizontallyScrolling(true)
 		binding.logTextView.movementMethod = ScrollingMovementMethod()
 		viewModel.logText.observe(this, Observer {
+			binding.logTextView.text = it
 			val textLayout = binding.logTextView.layout ?: return@Observer
 			val lineCount = textLayout.lineCount
 			if(lineCount < 1)
 				return@Observer
-			binding.logTextView.text = it
 			val scrollY = textLayout.getLineBottom(lineCount - 1) - binding.logTextView.height + binding.logTextView.paddingTop + binding.logTextView.paddingBottom
 			binding.logTextView.scrollTo(0, max(scrollY, 0))
 		})
@@ -61,16 +61,16 @@ class RegistExecuteActivity: AppCompatActivity()
 				RegistExecuteViewModel.State.FAILED ->
 				{
 					binding.infoTextView.visibility = View.VISIBLE
-					binding.infoTextView.setText(R.string.regist_info_failed)
+					binding.infoTextView.setText(viewModel.failureHint)
 					setResult(RESULT_FAILED)
 				}
 				RegistExecuteViewModel.State.SUCCESSFUL, RegistExecuteViewModel.State.SUCCESSFUL_DUPLICATE ->
 				{
 					binding.infoTextView.visibility = View.VISIBLE
 					binding.infoTextView.setText(R.string.regist_info_success)
-					setResult(RESULT_OK)
 					if(it == RegistExecuteViewModel.State.SUCCESSFUL_DUPLICATE)
 						showDuplicateDialog()
+					else setResult(RESULT_OK)
 				}
 				RegistExecuteViewModel.State.STOPPED ->
 				{
@@ -106,7 +106,8 @@ class RegistExecuteActivity: AppCompatActivity()
 	override fun onStop()
 	{
 		super.onStop()
-		viewModel.stop()
+		if(isFinishing)
+			viewModel.stop()
 	}
 
 	private var dialog: AlertDialog? = null
@@ -120,7 +121,8 @@ class RegistExecuteActivity: AppCompatActivity()
 
 		dialog = MaterialAlertDialogBuilder(this)
 			.setMessage(getString(R.string.alert_regist_duplicate, macStr))
-			.setNegativeButton(R.string.action_regist_discard) { _, _ ->  }
+			.setNegativeButton(R.string.action_regist_discard) { _, _ -> setResult(Activity.RESULT_CANCELED); finish() }
+			.setOnCancelListener { setResult(Activity.RESULT_CANCELED); finish() }
 			.setPositiveButton(R.string.action_regist_overwrite) { _, _ ->
 				viewModel.saveHost()
 			}

@@ -24,13 +24,14 @@ typedef uint32_t in_addr_t;
 #define REGIST_PORT 9295
 
 #define SEARCH_REQUEST_SLEEP_MS 100
-#define REGIST_SEARCH_TIMEOUT_MS 3000
-#define REGIST_REPONSE_TIMEOUT_MS 3000
+#define REGIST_SEARCH_TIMEOUT_MS 5000
+#define REGIST_REPONSE_TIMEOUT_MS 5000
 
 static void *regist_thread_func(void *user);
 static ChiakiErrorCode regist_search(ChiakiRegist *regist, struct addrinfo *addrinfos, struct sockaddr *recv_addr, socklen_t *recv_addr_size);
 static chiaki_socket_t regist_search_connect(ChiakiRegist *regist, struct addrinfo *addrinfos, struct sockaddr *send_addr, socklen_t *send_addr_len);
-static chiaki_socket_t regist_request_connect(ChiakiRegist *regist, const struct sockaddr *addr, size_t addr_len);
+static chiaki_socket_t regist_request_connect(ChiakiRegist *regist, const struct sockaddr *addr, size_t addr_len, ChiakiErrorCode *error);
+static ChiakiErrorCode regist_send_all(ChiakiRegist *regist, chiaki_socket_t sock, const uint8_t *buf, size_t size);
 static ChiakiErrorCode regist_recv_response(ChiakiRegist *regist, ChiakiRegisteredHost *host, chiaki_socket_t sock, ChiakiRPCrypt *rpcrypt);
 static ChiakiErrorCode regist_parse_response_payload(ChiakiRegist *regist, ChiakiRegisteredHost *host, char *buf, size_t buf_size);
 
@@ -277,34 +278,23 @@ static void *regist_thread_func(void *user)
 		goto fail_addrinfos;
 	}
 
-	chiaki_socket_t sock = regist_request_connect(regist, &recv_addr, recv_addr_size);
+	chiaki_socket_t sock = regist_request_connect(regist, &recv_addr, recv_addr_size, &err);
 	if(CHIAKI_SOCKET_IS_INVALID(sock))
 	{
-		CHIAKI_LOGE(regist->log, "Regist eventually failed to connect for request");
+		if(err == CHIAKI_ERR_CANCELED) canceled = true;
+		else CHIAKI_LOGE(regist->log, "Regist eventually failed to connect for request: %s", chiaki_error_string(err));
 		goto fail_addrinfos;
 	}
 
 	CHIAKI_LOGI(regist->log, "Regist connected to %s, sending request", regist->info.host);
 
-	int s = send(sock, request_header, request_header_size, 0);
-	if(s < 0)
+	err = regist_send_all(regist, sock, (const uint8_t *)request_header, (size_t)request_header_size);
+	if(err == CHIAKI_ERR_SUCCESS)
+		err = regist_send_all(regist, sock, payload, payload_size);
+	if(err != CHIAKI_ERR_SUCCESS)
 	{
-#ifdef _WIN32
-		CHIAKI_LOGE(regist->log, "Regist failed to send request header: %u", WSAGetLastError());
-#else
-		CHIAKI_LOGE(regist->log, "Regist failed to send request header: %s", strerror(errno));
-#endif
-		goto fail_socket;
-	}
-
-	s = send(sock, payload, payload_size, 0);
-	if(s < 0)
-	{
-#ifdef _WIN32
-		CHIAKI_LOGE(regist->log, "Regist failed to send payload: %u", WSAGetLastError());
-#else
-		CHIAKI_LOGE(regist->log, "Regist failed to send payload: %s", strerror(errno));
-#endif
+		if(err == CHIAKI_ERR_CANCELED) canceled = true;
+		else CHIAKI_LOGE(regist->log, "Regist failed to send request: %s", chiaki_error_string(err));
 		goto fail_socket;
 	}
 
@@ -495,33 +485,67 @@ connect_fail:
 	return sock;
 }
 
-static chiaki_socket_t regist_request_connect(ChiakiRegist *regist, const struct sockaddr *addr, size_t addr_len)
+static chiaki_socket_t regist_request_connect(ChiakiRegist *regist, const struct sockaddr *addr, size_t addr_len, ChiakiErrorCode *error)
 {
+	*error = CHIAKI_ERR_NETWORK;
 	chiaki_socket_t sock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
 	if(CHIAKI_SOCKET_IS_INVALID(sock))
-	{
 		return CHIAKI_INVALID_SOCKET;
-	}
-
-	int r = connect(sock, addr, addr_len);
-	if(r < 0)
+	*error = chiaki_socket_set_nonblock(sock, true);
+	if(*error != CHIAKI_ERR_SUCCESS)
+		goto fail;
+	if(connect(sock, addr, (socklen_t)addr_len) < 0)
 	{
-		int errsv = errno;
-#ifdef _WIN32
-		CHIAKI_LOGE(regist->log, "Regist connect failed: %u", WSAGetLastError());
-#else
-		CHIAKI_LOGE(regist->log, "Regist connect failed: %s", strerror(errsv));
-#endif
-		CHIAKI_SOCKET_CLOSE(sock);
-		sock = CHIAKI_INVALID_SOCKET;
+		if(!CHIAKI_SOCKET_EINPROGRESS)
+		{
+			*error = CHIAKI_ERR_NETWORK;
+			goto fail;
+		}
+		*error = chiaki_stop_pipe_select_single(&regist->stop_pipe, sock, true, REGIST_REPONSE_TIMEOUT_MS);
+		if(*error != CHIAKI_ERR_SUCCESS)
+			goto fail;
+		int socket_error = 0;
+		socklen_t error_size = sizeof(socket_error);
+		if(getsockopt(sock, SOL_SOCKET, SO_ERROR, (void *)&socket_error, &error_size) < 0 || socket_error)
+		{
+			*error = CHIAKI_ERR_NETWORK;
+			goto fail;
+		}
 	}
-
+	*error = CHIAKI_ERR_SUCCESS;
 	return sock;
+fail:
+	CHIAKI_SOCKET_CLOSE(sock);
+	return CHIAKI_INVALID_SOCKET;
+}
+
+static ChiakiErrorCode regist_send_all(ChiakiRegist *regist, chiaki_socket_t sock, const uint8_t *buf, size_t size)
+{
+	uint64_t started = chiaki_time_now_monotonic_ms();
+	while(size)
+	{
+		uint64_t elapsed = chiaki_time_now_monotonic_ms() - started;
+		if(elapsed >= REGIST_REPONSE_TIMEOUT_MS)
+			return CHIAKI_ERR_TIMEOUT;
+		ChiakiErrorCode err = chiaki_stop_pipe_select_single(&regist->stop_pipe, sock, true, REGIST_REPONSE_TIMEOUT_MS - elapsed);
+		if(err != CHIAKI_ERR_SUCCESS)
+			return err;
+		int flags = 0;
+#ifdef MSG_NOSIGNAL
+		flags = MSG_NOSIGNAL;
+#endif
+		int written = send(sock, (const char *)buf, (int)size, flags);
+		if(written <= 0)
+			return CHIAKI_ERR_NETWORK;
+		buf += written;
+		size -= written;
+	}
+	return CHIAKI_ERR_SUCCESS;
 }
 
 static ChiakiErrorCode regist_recv_response(ChiakiRegist *regist, ChiakiRegisteredHost *host, chiaki_socket_t sock, ChiakiRPCrypt *rpcrypt)
 {
-	uint8_t buf[0x200];
+	uint8_t buf[4096];
 	size_t buf_filled_size;
 	size_t header_size;
 	ChiakiErrorCode err = chiaki_recv_http_header(sock, (char *)buf, sizeof(buf), &header_size, &buf_filled_size, &regist->stop_pipe, REGIST_REPONSE_TIMEOUT_MS);
@@ -529,7 +553,7 @@ static ChiakiErrorCode regist_recv_response(ChiakiRegist *regist, ChiakiRegister
 		return err;
 	if(err != CHIAKI_ERR_SUCCESS)
 	{
-		CHIAKI_LOGE(regist->log, "Regist failed to receive response HTTP header");
+		CHIAKI_LOGE(regist->log, "Regist failed to receive response HTTP header: %s", chiaki_error_string(err));
 		return err;
 	}
 
@@ -567,7 +591,13 @@ static ChiakiErrorCode regist_recv_response(ChiakiRegist *regist, ChiakiRegister
 	{
 		if(strcmp(header->key, "Content-Length") == 0)
 		{
-			content_size = (size_t)strtoull(header->value, NULL, 0);
+			char *end = NULL;
+			errno = 0;
+			unsigned long long size = strtoull(header->value, &end, 10);
+			if(errno || end == header->value || size > SIZE_MAX)
+				continue;
+			while(*end == ' ' || *end == '\t') end++;
+			if(!*end) content_size = (size_t)size;
 		}
 	}
 
@@ -579,15 +609,19 @@ static ChiakiErrorCode regist_recv_response(ChiakiRegist *regist, ChiakiRegister
 		return CHIAKI_ERR_INVALID_RESPONSE;
 	}
 
-	if(content_size + header_size > sizeof(buf))
+	if(header_size > sizeof(buf) || content_size > sizeof(buf) - header_size)
 	{
 		CHIAKI_LOGE(regist->log, "Regist response content too big");
 		return CHIAKI_ERR_BUF_TOO_SMALL;
 	}
 
+	uint64_t started = chiaki_time_now_monotonic_ms();
 	while(buf_filled_size < content_size + header_size)
 	{
-		err = chiaki_stop_pipe_select_single(&regist->stop_pipe, sock, false, REGIST_REPONSE_TIMEOUT_MS);
+		uint64_t elapsed = chiaki_time_now_monotonic_ms() - started;
+		if(elapsed >= REGIST_REPONSE_TIMEOUT_MS)
+			return CHIAKI_ERR_TIMEOUT;
+		err = chiaki_stop_pipe_select_single(&regist->stop_pipe, sock, false, REGIST_REPONSE_TIMEOUT_MS - elapsed);
 		if(err != CHIAKI_ERR_SUCCESS)
 		{
 			if(err == CHIAKI_ERR_TIMEOUT)
@@ -605,11 +639,12 @@ static ChiakiErrorCode regist_recv_response(ChiakiRegist *regist, ChiakiRegister
 	}
 
 	uint8_t *payload = buf + header_size;
-	size_t payload_size = buf_filled_size - header_size;
-	chiaki_rpcrypt_decrypt(rpcrypt, 0, payload, payload, payload_size);
+	size_t payload_size = content_size;
+	err = chiaki_rpcrypt_decrypt(rpcrypt, 0, payload, payload, payload_size);
+	if(err != CHIAKI_ERR_SUCCESS)
+		return err;
 
-	CHIAKI_LOGI(regist->log, "Regist response payload (decrypted):");
-	chiaki_log_hexdump(regist->log, CHIAKI_LOG_VERBOSE, payload, payload_size);
+	// Do not dump decrypted account/pairing keys into a shareable log.
 
 	err = regist_parse_response_payload(regist, host, (char *)payload, payload_size);
 	if(err != CHIAKI_ERR_SUCCESS)

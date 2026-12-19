@@ -23,6 +23,7 @@ class RegistActivity: AppCompatActivity(), RevealActivity
 	{
 		const val EXTRA_HOST = "regist_host"
 		const val EXTRA_BROADCAST = "regist_broadcast"
+		const val EXTRA_PS5 = "regist_ps5"
 		const val EXTRA_ASSIGN_MANUAL_HOST_ID = "assign_manual_host_id"
 
 		private const val PIN_LENGTH = 8
@@ -46,12 +47,24 @@ class RegistActivity: AppCompatActivity(), RevealActivity
 
 		viewModel = ViewModelProvider(this).get(RegistViewModel::class.java)
 
-		binding.hostEditText.setText(intent.getStringExtra(EXTRA_HOST) ?: "255.255.255.255")
-		binding.broadcastCheckBox.isChecked = intent.getBooleanExtra(EXTRA_BROADCAST, true)
+		if(savedInstanceState == null)
+		{
+			binding.hostEditText.setText(intent.getStringExtra(EXTRA_HOST) ?: "")
+			binding.broadcastCheckBox.isChecked = intent.getBooleanExtra(EXTRA_BROADCAST, false)
+			if(intent.hasExtra(EXTRA_PS5))
+				viewModel.ps4Version.value = if(intent.getBooleanExtra(EXTRA_PS5, false))
+					RegistViewModel.ConsoleVersion.PS5 else RegistViewModel.ConsoleVersion.PS4_GE_8
+		}
+		binding.broadcastCheckBox.setOnCheckedChangeListener { _, checked ->
+			if(checked && binding.hostEditText.text.isNullOrBlank())
+				binding.hostEditText.setText("255.255.255.255")
+			else if(!checked && binding.hostEditText.text.toString() == "255.255.255.255")
+				binding.hostEditText.setText("")
+		}
 
 		binding.registButton.setOnClickListener { doRegist() }
 
-		binding.ps4VersionRadioGroup.check(when(viewModel.ps4Version.value ?: RegistViewModel.ConsoleVersion.PS5) {
+		binding.ps4VersionRadioGroup.check(when(viewModel.ps4Version.value ?: RegistViewModel.ConsoleVersion.PS4_GE_8) {
 			RegistViewModel.ConsoleVersion.PS5 -> R.id.ps5RadioButton
 			RegistViewModel.ConsoleVersion.PS4_GE_8 -> R.id.ps4VersionGE8RadioButton
 			RegistViewModel.ConsoleVersion.PS4_GE_7 -> R.id.ps4VersionGE7RadioButton
@@ -81,19 +94,37 @@ class RegistActivity: AppCompatActivity(), RevealActivity
 		})
 	}
 
+	// A real console account ID may be supplied in its existing Base64 form or
+	// explicitly as an unsigned decimal/hex value. Never invent an account ID.
+	private fun parseAccountId(value: String): ByteArray?
+	{
+		val numeric = when {
+			value.startsWith("decimal:", ignoreCase = true) -> value.substringAfter(':').trim().toULongOrNull()
+			value.startsWith("0x", ignoreCase = true) -> value.substring(2).toULongOrNull(16)
+			else -> null
+		}
+		if(value.startsWith("decimal:", ignoreCase = true) || value.startsWith("0x", ignoreCase = true))
+			return numeric?.let { id -> ByteArray(8) { index -> (id shr (index * 8)).toByte() } }
+		return try {
+			Base64.decode(value, Base64.DEFAULT).takeIf { it.size == RegistInfo.ACCOUNT_ID_SIZE }
+		} catch(e: IllegalArgumentException) { null }
+	}
+
 	private fun doRegist()
 	{
-		val ps4Version = viewModel.ps4Version.value ?: RegistViewModel.ConsoleVersion.PS5
+		val ps4Version = viewModel.ps4Version.value ?: RegistViewModel.ConsoleVersion.PS4_GE_8
 
 		val host = binding.hostEditText.text.toString().trim()
-		val hostValid = host.isNotEmpty()
 		val broadcast = binding.broadcastCheckBox.isChecked
+		val hostValid = host.isNotEmpty() && host.length <= 253 &&
+				host.all { it.isLetterOrDigit() || it == '.' || it == '-' } &&
+				(broadcast || host != "255.255.255.255")
 
 		val psnId = binding.psnIdEditText.text.toString().trim()
 		val psnOnlineId: String? = if(ps4Version == RegistViewModel.ConsoleVersion.PS4_LT_7) psnId else null
 		val psnAccountId: ByteArray? =
 			if(ps4Version != RegistViewModel.ConsoleVersion.PS4_LT_7)
-				try { Base64.decode(psnId, Base64.DEFAULT) } catch(e: IllegalArgumentException) { null }
+				parseAccountId(psnId)
 			else
 				null
 		val psnIdValid = when(ps4Version)
@@ -104,7 +135,7 @@ class RegistActivity: AppCompatActivity(), RevealActivity
 
 
 		val pin = binding.pinEditText.text.toString()
-		val pinValid = pin.length == PIN_LENGTH
+		val pinValid = pin.length == PIN_LENGTH && pin.all { it in '0'..'9' }
 
 		binding.hostEditText.error = if(!hostValid) getString(R.string.entered_host_invalid) else null
 		binding.psnIdEditText.error =
@@ -142,7 +173,15 @@ class RegistActivity: AppCompatActivity(), RevealActivity
 	override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?)
 	{
 		super.onActivityResult(requestCode, resultCode, data)
-		if(requestCode == REQUEST_REGIST && resultCode == RESULT_OK)
-			finish()
+		if(requestCode == REQUEST_REGIST)
+		{
+			if(resultCode == RESULT_OK) finish()
+			else if(resultCode == RegistExecuteActivity.RESULT_FAILED)
+			{
+				// Never silently reuse a PIN from a failed registration attempt.
+				binding.pinEditText.text?.clear()
+				binding.pinEditText.requestFocus()
+			}
+		}
 	}
 }
