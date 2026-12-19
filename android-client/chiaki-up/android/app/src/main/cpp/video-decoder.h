@@ -14,11 +14,13 @@ typedef struct ANativeWindow ANativeWindow;
 typedef struct android_chiaki_video_decoder_t
 {
 	ChiakiLog *log;
-	ChiakiMutex codec_mutex;
+	ChiakiMutex lifecycle_mutex; // serializes creation and teardown
+	ChiakiMutex codec_mutex; // protects codec access and stop flag
 	AMediaCodec *codec;
 	ANativeWindow *window;
 	uint64_t timestamp_cur;
 	ChiakiThread output_thread;
+	bool output_thread_started;
 	bool shutdown_output;
 	int32_t target_width;
 	int32_t target_height;
@@ -27,7 +29,7 @@ typedef struct android_chiaki_video_decoder_t
 
 ChiakiErrorCode android_chiaki_video_decoder_init(AndroidChiakiVideoDecoder *decoder, ChiakiLog *log, int32_t target_width, int32_t target_height, ChiakiCodec codec);
 void android_chiaki_video_decoder_fini(AndroidChiakiVideoDecoder *decoder);
-void android_chiaki_video_decoder_set_surface(AndroidChiakiVideoDecoder *decoder, JNIEnv *env, jobject surface);
+bool android_chiaki_video_decoder_set_surface(AndroidChiakiVideoDecoder *decoder, JNIEnv *env, jobject surface);
 bool android_chiaki_video_decoder_video_sample(uint8_t *buf, size_t buf_size, void *user);
 
 #endif

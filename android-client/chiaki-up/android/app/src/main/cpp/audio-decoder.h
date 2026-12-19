@@ -17,10 +17,13 @@ typedef struct android_chiaki_audio_decoder_t
 	ChiakiLog *log;
 	ChiakiAudioHeader audio_header;
 
-	ChiakiMutex codec_mutex;
+	ChiakiMutex lifecycle_mutex; // serializes creation and teardown
+	ChiakiMutex codec_mutex; // protects codec access and stop flag
 	struct AMediaCodec *codec;
 	uint64_t timestamp_cur;
 	ChiakiThread output_thread;
+	bool output_thread_started;
+	bool shutdown_output;
 
 	AndroidChiakiAudioDecoderSettingsCallback settings_cb;
 	AndroidChiakiAudioDecoderFrameCallback frame_cb;
